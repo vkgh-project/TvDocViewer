@@ -1,0 +1,163 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 100vw;
+    height: 100vh;
+    overflow: hidden;
+    background: #0b1120;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  }
+  #stage {
+    position: relative;
+    background: #ffffff;
+    color: #111827;
+    box-shadow: 0 20px 60px rgba(0, 0, 0, 0.65);
+    overflow: hidden;
+    transform-origin: center center;
+  }
+  body.dark-slides #stage {
+    background: #1e293b;
+    color: #f8fafc;
+  }
+  .el-box {
+    position: absolute;
+    overflow: hidden;
+    word-wrap: break-word;
+    line-height: 1.3;
+  }
+  .el-box p { margin-bottom: 0.35em; }
+  .el-img {
+    position: absolute;
+    object-fit: contain;
+  }
+  .el-table {
+    position: absolute;
+    border-collapse: collapse;
+    font-size: 16px;
+  }
+  .el-table td {
+    border: 1px solid #94a3b8;
+    padding: 6px 10px;
+    vertical-align: top;
+  }
+</style>
+</head>
+<body>
+<div id="stage"></div>
+<script>
+(function() {
+  let deck = { width: 960, height: 540, slides: [] };
+  let currentIndex = 0;
+  let zoomFactor = 1.0;
+
+  function fitStage() {
+    const stage = document.getElementById("stage");
+    stage.style.width = deck.width + "px";
+    stage.style.height = deck.height + "px";
+    const scaleX = window.innerWidth / deck.width;
+    const scaleY = window.innerHeight / deck.height;
+    const baseScale = Math.min(scaleX, scaleY);
+    stage.style.transform = "scale(" + (baseScale * zoomFactor) + ")";
+  }
+
+  function renderSlide(idx) {
+    if (!deck.slides || deck.slides.length === 0) return;
+    currentIndex = Math.max(0, Math.min(deck.slides.length - 1, idx));
+    const slide = deck.slides[currentIndex];
+    const stage = document.getElementById("stage");
+    stage.innerHTML = "";
+
+    // Render images first, then text/tables on top
+    (slide.elements || []).forEach(el => {
+      if (el.type === "image" && el.src) {
+        const img = document.createElement("img");
+        img.className = "el-img";
+        img.src = el.src;
+        img.style.left = el.x + "px";
+        img.style.top = el.y + "px";
+        img.style.width = el.w + "px";
+        img.style.height = el.h + "px";
+        stage.appendChild(img);
+      } else if (el.type === "text" && el.paragraphs && el.paragraphs.length > 0) {
+        const div = document.createElement("div");
+        div.className = "el-box";
+        div.style.left = el.x + "px";
+        div.style.top = el.y + "px";
+        div.style.width = el.w + "px";
+        div.style.height = el.h + "px";
+        el.paragraphs.forEach(p => {
+          const pEl = document.createElement("p");
+          if (p.align) pEl.style.textAlign = p.align;
+          if (p.bullet) {
+            const b = document.createElement("span");
+            b.textContent = "• ";
+            pEl.appendChild(b);
+          }
+          (p.runs || []).forEach(r => {
+            const span = document.createElement("span");
+            span.textContent = r.text || "";
+            if (r.bold) span.style.fontWeight = "700";
+            if (r.italic) span.style.fontStyle = "italic";
+            if (r.sizePt) span.style.fontSize = (r.sizePt * 1.33) + "px";
+            if (r.color) span.style.color = "#" + r.color;
+            pEl.appendChild(span);
+          });
+          div.appendChild(pEl);
+        });
+        stage.appendChild(div);
+      } else if (el.type === "table" && el.rows) {
+        const tbl = document.createElement("table");
+        tbl.className = "el-table";
+        tbl.style.left = el.x + "px";
+        tbl.style.top = el.y + "px";
+        tbl.style.width = el.w + "px";
+        el.rows.forEach(row => {
+          const tr = document.createElement("tr");
+          row.forEach(cell => {
+            const td = document.createElement("td");
+            td.textContent = cell;
+            tr.appendChild(td);
+          });
+          tbl.appendChild(tr);
+        });
+        stage.appendChild(tbl);
+      }
+    });
+
+    fitStage();
+  }
+
+  window.addEventListener("resize", fitStage);
+
+  window.loadDeck = function(base64Json) {
+    const bytes = Uint8Array.from(atob(base64Json), c => c.charCodeAt(0));
+    const jsonStr = new TextDecoder("utf-8").decode(bytes);
+    deck = JSON.parse(jsonStr);
+    zoomFactor = 1.0;
+    renderSlide(0);
+  };
+
+  window.goToSlide = function(idx) {
+    renderSlide(idx);
+  };
+
+  window.setZoom = function(z) {
+    zoomFactor = Math.max(0.5, Math.min(2.5, z));
+    fitStage();
+  };
+
+  window.toggleTheme = function() {
+    document.body.classList.toggle("dark-slides");
+  };
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">TV Doc Viewer</string>
+    <string name="subtitle_formats">PPTX · PDF · Markdown · HTML</string>
+    <string name="btn_open_file">Open File</string>
+    <string name="btn_clear_recent">Clear Recent</string>
+    <string name="recent_files_header">Recent Files</string>
+    <string name="no_recent_files">No recent files yet. Press Open File or launch a document from a file manager.</string>
+    <string name="hud_hint">D-Pad: Navigate/Scroll  ·  OK: Toggle Menu  ·  Back: Exit</string>
+    <string name="hud_zoom_in">Zoom +</string>
+    <string name="hud_zoom_out">Zoom -</string>
+    <string name="hud_fit">Fit</string>
+    <string name="hud_theme">Theme</string>
+    <string name="hud_prev">Prev</string>
+    <string name="hud_next">Next</string>
+    <string name="error_unsupported">Unsupported file format</string>
+    <string name="error_open_failed">Could not open file</string>
+</resources>

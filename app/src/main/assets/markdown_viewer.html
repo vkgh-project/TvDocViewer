@@ -1,0 +1,246 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<style>
+  :root {
+    --bg: #0f172a;
+    --fg: #f1f5f9;
+    --muted: #94a3b8;
+    --code-bg: #1e293b;
+    --border: #334155;
+    --accent: #38bdf8;
+    --font-size: 24px;
+  }
+  body.light {
+    --bg: #f8fafc;
+    --fg: #0f172a;
+    --muted: #475569;
+    --code-bg: #e2e8f0;
+    --border: #cbd5e1;
+    --accent: #0284c7;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: var(--bg);
+    color: var(--fg);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    font-size: var(--font-size);
+    line-height: 1.65;
+  }
+  #content {
+    max-width: 1100px;
+    margin: 0 auto;
+    padding: 56px 72px 120px;
+  }
+  h1, h2, h3, h4 {
+    color: var(--fg);
+    margin-top: 1.5em;
+    margin-bottom: 0.6em;
+    line-height: 1.25;
+  }
+  h1 { font-size: 2.0em; border-bottom: 2px solid var(--border); padding-bottom: 0.3em; }
+  h2 { font-size: 1.55em; border-bottom: 1px solid var(--border); padding-bottom: 0.2em; }
+  h3 { font-size: 1.25em; }
+  a { color: var(--accent); text-decoration: none; }
+  code {
+    background: var(--code-bg);
+    padding: 0.15em 0.4em;
+    border-radius: 6px;
+    font-family: "JetBrains Mono", "Roboto Mono", monospace;
+    font-size: 0.88em;
+  }
+  pre {
+    background: var(--code-bg);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 20px 24px;
+    overflow-x: auto;
+  }
+  pre code { background: none; padding: 0; font-size: 0.82em; }
+  blockquote {
+    margin: 1.2em 0;
+    padding: 0.6em 1.2em;
+    border-left: 4px solid var(--accent);
+    background: var(--code-bg);
+    color: var(--muted);
+    border-radius: 0 8px 8px 0;
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    margin: 1.2em 0;
+  }
+  th, td {
+    border: 1px solid var(--border);
+    padding: 10px 14px;
+    text-align: left;
+  }
+  th { background: var(--code-bg); }
+  hr { border: none; border-top: 1px solid var(--border); margin: 2em 0; }
+  img { max-width: 100%; border-radius: 8px; }
+  ul, ol { padding-left: 1.6em; }
+  li { margin: 0.35em 0; }
+</style>
+</head>
+<body>
+<div id="content"></div>
+<script>
+(function() {
+  let fontSize = 24;
+
+  function escapeHtml(s) {
+    return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  }
+
+  function inlineFormat(s) {
+    s = escapeHtml(s);
+    s = s.replace(/`([^`]+)`/g, "<code>$1</code>");
+    s = s.replace(/!\[([^\]]*)\]\(([^)]+)\)/g, '<img alt="$1" src="$2">');
+    s = s.replace(/\[([^\]]+)\]\(([^)]+)\)/g, '<a href="$2">$1</a>');
+    s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+    s = s.replace(/__([^_]+)__/g, "<strong>$1</strong>");
+    s = s.replace(/\*([^*]+)\*/g, "<em>$1</em>");
+    s = s.replace(/_([^_]+)_/g, "<em>$1</em>");
+    s = s.replace(/~~([^~]+)~~/g, "<del>$1</del>");
+    return s;
+  }
+
+  function parseMarkdown(md) {
+    const lines = md.replace(/\r\n/g, "\n").split("\n");
+    let html = "";
+    let inCode = false;
+    let codeBuf = [];
+    let inUl = false;
+    let inOl = false;
+    let inTable = false;
+
+    function closeLists() {
+      if (inUl) { html += "</ul>"; inUl = false; }
+      if (inOl) { html += "</ol>"; inOl = false; }
+    }
+    function closeTable() {
+      if (inTable) { html += "</tbody></table>"; inTable = false; }
+    }
+
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+
+      if (line.trim().startsWith("```")) {
+        closeLists(); closeTable();
+        if (!inCode) {
+          inCode = true;
+          codeBuf = [];
+        } else {
+          html += "<pre><code>" + escapeHtml(codeBuf.join("\n")) + "</code></pre>";
+          inCode = false;
+        }
+        continue;
+      }
+      if (inCode) {
+        codeBuf.push(line);
+        continue;
+      }
+
+      if (line.trim() === "") {
+        closeLists(); closeTable();
+        continue;
+      }
+
+      // Table detection
+      if (line.includes("|") && i + 1 < lines.length && /^\s*\|?[\s:-]+\|[\s|:-]*$/.test(lines[i + 1])) {
+        closeLists();
+        const headers = line.trim().replace(/^\||\|$/g, "").split("|").map(c => c.trim());
+        html += "<table><thead><tr>" + headers.map(h => "<th>" + inlineFormat(h) + "</th>").join("") + "</tr></thead><tbody>";
+        inTable = true;
+        i++; // skip separator
+        continue;
+      }
+      if (inTable && line.includes("|")) {
+        const cols = line.trim().replace(/^\||\|$/g, "").split("|").map(c => c.trim());
+        html += "<tr>" + cols.map(c => "<td>" + inlineFormat(c) + "</td>").join("") + "</tr>";
+        continue;
+      } else {
+        closeTable();
+      }
+
+      // Headings
+      const hMatch = line.match(/^(#{1,4})\s+(.*)$/);
+      if (hMatch) {
+        closeLists();
+        const lvl = hMatch[1].length;
+        html += "<h" + lvl + ">" + inlineFormat(hMatch[2]) + "</h" + lvl + ">";
+        continue;
+      }
+
+      // Horizontal rule
+      if (/^(\*{3,}|-{3,}|_{3,})$/.test(line.trim())) {
+        closeLists();
+        html += "<hr>";
+        continue;
+      }
+
+      // Blockquote
+      if (line.trim().startsWith(">")) {
+        closeLists();
+        html += "<blockquote>" + inlineFormat(line.trim().replace(/^>\s?/, "")) + "</blockquote>";
+        continue;
+      }
+
+      // Unordered list
+      const ulMatch = line.match(/^\s*[-*+]\s+(.*)$/);
+      if (ulMatch) {
+        if (inOl) { html += "</ol>"; inOl = false; }
+        if (!inUl) { html += "<ul>"; inUl = true; }
+        let text = ulMatch[1];
+        text = text.replace(/^\[x\]\s+/i, "&#9745; ").replace(/^\[\s\]\s+/, "&#9744; ");
+        html += "<li>" + inlineFormat(text) + "</li>";
+        continue;
+      }
+
+      // Ordered list
+      const olMatch = line.match(/^\s*\d+\.\s+(.*)$/);
+      if (olMatch) {
+        if (inUl) { html += "</ul>"; inUl = false; }
+        if (!inOl) { html += "<ol>"; inOl = true; }
+        html += "<li>" + inlineFormat(olMatch[1]) + "</li>";
+        continue;
+      }
+
+      closeLists();
+      html += "<p>" + inlineFormat(line) + "</p>";
+    }
+
+    if (inCode) html += "<pre><code>" + escapeHtml(codeBuf.join("\n")) + "</code></pre>";
+    closeLists();
+    closeTable();
+    return html;
+  }
+
+  window.renderMarkdown = function(base64Utf8) {
+    const bytes = Uint8Array.from(atob(base64Utf8), c => c.charCodeAt(0));
+    const text = new TextDecoder("utf-8").decode(bytes);
+    document.getElementById("content").innerHTML = parseMarkdown(text);
+    window.scrollTo(0, 0);
+  };
+
+  window.toggleTheme = function() {
+    document.body.classList.toggle("light");
+  };
+
+  window.adjustFontSize = function(delta) {
+    fontSize = Math.max(14, Math.min(48, fontSize + delta));
+    document.documentElement.style.setProperty("--font-size", fontSize + "px");
+  };
+
+  window.resetFontSize = function() {
+    fontSize = 24;
+    document.documentElement.style.setProperty("--font-size", fontSize + "px");
+  };
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="tv_bg">#0F172A</color>
+    <color name="tv_surface">#1E293B</color>
+    <color name="tv_surface_focused">#26354D</color>
+    <color name="tv_accent">#38BDF8</color>
+    <color name="tv_accent_dark">#0284C7</color>
+    <color name="tv_text_primary">#F8FAFC</color>
+    <color name="tv_text_secondary">#94A3B8</color>
+    <color name="tv_hud_bg">#D90F172A</color>
+    <color name="tv_badge_pdf">#EF4444</color>
+    <color name="tv_badge_pptx">#F97316</color>
+    <color name="tv_badge_md">#10B981</color>
+    <color name="tv_badge_html">#3B82F6</color>
+</resources>
