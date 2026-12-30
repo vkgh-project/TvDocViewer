@@ -3,13 +3,16 @@ package com.tvdocviewer.viewer
 import android.util.Base64
 import org.json.JSONArray
 import org.json.JSONObject
-import org.xmlpull.v1.XmlPullParser
-import org.xmlpull.v1.XmlPullParserFactory
+import org.w3c.dom.Element
+import org.w3c.dom.Node
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.InputStream
+import java.util.Locale
 import java.util.zip.ZipFile
 import java.util.zip.ZipInputStream
+import javax.xml.parsers.DocumentBuilderFactory
+import kotlin.math.roundToInt
 
 data class PptxDeck(
     val widthPx: Double,
@@ -20,14 +23,79 @@ data class PptxDeck(
 }
 
 /**
- * Lightweight 100% offline OOXML (.pptx) parser using Android's built-in ZipFile/ZipInputStream
- * and XmlPullParser. Extracts slide order, dimensions, background color, positioned text frames,
- * tables, and embedded images into per-slide JSON strings.
+ * 100% offline OOXML (.pptx) parser with support for:
+ * - Theme color schemes (dk1, lt1, accent1..6, tx1, bg1 + tint/shade/lumMod/alpha)
+ * - Slide Master & Slide Layout inheritance (backgrounds, background images, static shapes/logos,
+ *   and placeholder bounding boxes so text never jumps to default positions)
+ * - Grouped shapes (<p:grpSp>) coordinate transforms (off/ext + chOff/chExt)
+ * - Decorative shapes (solidFill, gradFill, blipFill, borders, roundRect, ellipse, rotation)
+ * - Formatted text runs, bullets, alignment, vertical anchoring, line breaks (<a:br/>), and tables
  */
 object PptxParser {
 
     // 1 point = 12700 EMUs; 1 CSS px (at 96 DPI) = 9525 EMUs
     private const val EMU_PER_PX = 9525.0
+
+    private data class RectD(
+        val x: Double,
+        val y: Double,
+        val w: Double,
+        val h: Double,
+        val rotDeg: Double = 0.0
+    )
+
+    private data class GroupTransform(
+        val offsetX: Double = 0.0,
+        val offsetY: Double = 0.0,
+        val scaleX: Double = 1.0,
+        val scaleY: Double = 1.0
+    ) {
+        fun apply(r: RectD): RectD = RectD(
+            x = offsetX + r.x * scaleX,
+            y = offsetY + r.y * scaleY,
+            w = r.w * scaleX,
+            h = r.h * scaleY,
+            rotDeg = r.rotDeg
+        )
+
+        fun compose(childOffX: Double, childOffY: Double, childW: Double, childH: Double,
+                    chOffX: Double, chOffY: Double, chW: Double, chH: Double): GroupTransform {
+            val mappedOffX = offsetX + childOffX * scaleX
+            val mappedOffY = offsetY + childOffY * scaleY
+            val mappedW = childW * scaleX
+            val mappedH = childH * scaleY
+            val sx = if (chW > 0.0) mappedW / chW else scaleX
+            val sy = if (chH > 0.0) mappedH / chH else scaleY
+            return GroupTransform(
+                offsetX = mappedOffX - chOffX * sx,
+                offsetY = mappedOffY - chOffY * sy,
+                scaleX = sx,
+                scaleY = sy
+            )
+        }
+    }
+
+    private data class PlaceholderDef(
+        val rect: RectD?,
+        val defaultFontPt: Double?,
+        val defaultColor: String?,
+        val defaultAlign: String?,
+        val anchor: String?
+    )
+
+    private data class BackgroundSpec(
+        val color: String? = null,
+        val gradient: String? = null,
+        val imageDataUri: String? = null
+    ) {
+        val isEmpty: Boolean get() = color == null && gradient == null && imageDataUri == null
+    }
+
+    private data class TemplateLayer(
+        val background: BackgroundSpec,
+        val staticElements: List<JSONObject>,
+        val placeholders: Map<String, PlaceholderDef>
+    )
 
     fun parseFile(file: File): PptxDeck {
         val entries = mutableMapOf<String, ByteArray>()
@@ -36,10 +104,8 @@ object PptxParser {
             while (enumEntries.hasMoreElements()) {
                 val entry = enumEntries.nextElement()
                 if (!entry.isDirectory && shouldKeepEntry(entry.name)) {
-                    val norm = normalizeZipKey(entry.name)
-                    zf.getInputStream(entry).use { stream ->
-                        entries[norm] = stream.readBytes()
-                    }
+                    val key = normalizeZipKey(entry.name)
+                    zf.getInputStream(entry).use { entries[key] = it.readBytes() }
                 }
             }
         }
@@ -52,8 +118,7 @@ object PptxParser {
             var entry = zis.nextEntry
             while (entry != null) {
                 if (!entry.isDirectory && shouldKeepEntry(entry.name)) {
-                    val norm = normalizeZipKey(entry.name)
-                    entries[norm] = zis.readBytes()
+                    entries[normalizeZipKey(entry.name)] = zis.readBytes()
                 }
                 zis.closeEntry()
                 entry = zis.nextEntry
@@ -67,6 +132,9 @@ object PptxParser {
         return lower == "ppt/presentation.xml" ||
             lower == "ppt/_rels/presentation.xml.rels" ||
             (lower.startsWith("ppt/slides/") && (lower.endsWith(".xml") || lower.endsWith(".rels"))) ||
+            (lower.startsWith("ppt/slidelayouts/") && (lower.endsWith(".xml") || lower.endsWith(".rels"))) ||
+            (lower.startsWith("ppt/slidemasters/") && (lower.endsWith(".xml") || lower.endsWith(".rels"))) ||
+            (lower.startsWith("ppt/theme/") && lower.endsWith(".xml")) ||
             lower.startsWith("ppt/media/")
     }
 
@@ -75,33 +143,28 @@ object PptxParser {
     }
 
     private fun parseEntries(entries: Map<String, ByteArray>): PptxDeck {
-        // Default 16:9 slide size (960x540 px)
         var slideWidthPx = 960.0
         var slideHeightPx = 540.0
         val slideRelIds = mutableListOf<String>()
 
+        val themeColors = parseThemeColors(entries)
+
         entries["ppt/presentation.xml"]?.let { bytes ->
-            val parser = newXmlParser(bytes)
-            var event = parser.eventType
-            while (event != XmlPullParser.END_DOCUMENT) {
-                if (event == XmlPullParser.START_TAG) {
-                    when (parser.name) {
-                        "sldSz" -> {
-                            val cx = parser.getAttributeValue(null, "cx")?.toDoubleOrNull()
-                            val cy = parser.getAttributeValue(null, "cy")?.toDoubleOrNull()
-                            if (cx != null && cy != null && cx > 0 && cy > 0) {
-                                slideWidthPx = cx / EMU_PER_PX
-                                slideHeightPx = cy / EMU_PER_PX
-                            }
-                        }
-                        "sldId" -> {
-                            // <p:sldId id="256" r:id="rId2"/> has BOTH id and r:id!
-                            val rId = findRelationshipAttr(parser, "id")
-                            if (!rId.isNullOrBlank()) slideRelIds.add(rId)
-                        }
+            val doc = parseXml(bytes)
+            doc?.let { d ->
+                val sldSz = firstDescendant(d.documentElement, "sldSz")
+                if (sldSz != null) {
+                    val cx = sldSz.getAttribute("cx").toDoubleOrNull()
+                    val cy = sldSz.getAttribute("cy").toDoubleOrNull()
+                    if (cx != null && cy != null && cx > 0 && cy > 0) {
+                        slideWidthPx = cx / EMU_PER_PX
+                        slideHeightPx = cy / EMU_PER_PX
                     }
                 }
-                event = parser.next()
+                forEachDescendant(d.documentElement, "sldId") { sldIdEl ->
+                    val rId = findRelationshipAttr(sldIdEl, "id")
+                    if (!rId.isNullOrBlank()) slideRelIds.add(rId)
+                }
             }
         }
 
@@ -122,13 +185,70 @@ object PptxParser {
                 }
         }
 
+        val masterCache = mutableMapOf<String, TemplateLayer>()
+        val layoutCache = mutableMapOf<String, TemplateLayer>()
+        val layoutToMaster = mutableMapOf<String, String>()
+
+        fun getMasterLayer(masterPath: String): TemplateLayer {
+            return masterCache.getOrPut(masterPath) {
+                parseTemplateLayer(masterPath, entries, themeColors, parentPlaceholders = emptyMap())
+            }
+        }
+
+        fun getLayoutLayer(layoutPath: String): Pair<TemplateLayer, TemplateLayer?> {
+            val layoutRelsPath = relsPathFor(layoutPath)
+            val masterPath = layoutToMaster.getOrPut(layoutPath) {
+                val rels = parseRelationshipsByType(entries[layoutRelsPath])
+                val target = rels.firstOrNull { it.type.contains("slideMaster", ignoreCase = true) }?.target
+                if (target != null) normalizePptPath(parentDirOf(layoutPath), target).lowercase() else ""
+            }
+            val masterLayer = if (masterPath.isNotEmpty() && entries.containsKey(masterPath)) {
+                getMasterLayer(masterPath)
+            } else null
+
+            val layoutLayer = layoutCache.getOrPut(layoutPath) {
+                parseTemplateLayer(
+                    layoutPath,
+                    entries,
+                    themeColors,
+                    parentPlaceholders = masterLayer?.placeholders.orEmpty()
+                )
+            }
+            return layoutLayer to masterLayer
+        }
+
         val slidesList = mutableListOf<String>()
         for (slidePath in slidePaths) {
             val slideBytes = entries[slidePath] ?: continue
-            val slideFileName = slidePath.substringAfterLast('/')
-            val relsPath = "ppt/slides/_rels/$slideFileName.rels"
-            val slideRels = parseRelationships(entries[relsPath])
-            slidesList.add(parseSlide(slideBytes, slideRels, entries).toString())
+            val slideRelsBytes = entries[relsPathFor(slidePath)]
+            val slideRels = parseRelationships(slideRelsBytes)
+            val slideRelItems = parseRelationshipsByType(slideRelsBytes)
+
+            val layoutTarget = slideRelItems
+                .firstOrNull { it.type.contains("slideLayout", ignoreCase = true) }?.target
+            val layoutPath = layoutTarget?.let { normalizePptPath(parentDirOf(slidePath), it).lowercase() }
+
+            val (layoutLayer, masterLayer) = if (layoutPath != null && entries.containsKey(layoutPath)) {
+                getLayoutLayer(layoutPath)
+            } else {
+                null to null
+            }
+
+            val mergedPlaceholders = mutableMapOf<String, PlaceholderDef>()
+            masterLayer?.placeholders?.let { mergedPlaceholders.putAll(it) }
+            layoutLayer?.placeholders?.let { mergedPlaceholders.putAll(it) }
+
+            val slideObj = parseSlide(
+                slideBytes = slideBytes,
+                slideDir = parentDirOf(slidePath),
+                slideRels = slideRels,
+                entries = entries,
+                themeColors = themeColors,
+                masterLayer = masterLayer,
+                layoutLayer = layoutLayer,
+                placeholders = mergedPlaceholders
+            )
+            slidesList.add(slideObj.toString())
         }
 
         return PptxDeck(
@@ -138,204 +258,490 @@ object PptxParser {
         )
     }
 
+    private fun parseTemplateLayer(
+        xmlPath: String,
+        entries: Map<String, ByteArray>,
+        themeColors: Map<String, String>,
+        parentPlaceholders: Map<String, PlaceholderDef>
+    ): TemplateLayer {
+        val bytes = entries[xmlPath] ?: return TemplateLayer(BackgroundSpec(), emptyList(), emptyMap())
+        val doc = parseXml(bytes) ?: return TemplateLayer(BackgroundSpec(), emptyList(), emptyMap())
+        val root = doc.documentElement
+        val dir = parentDirOf(xmlPath)
+        val rels = parseRelationships(entries[relsPathFor(xmlPath)])
+
+        val cSld = firstChild(root, "cSld") ?: return TemplateLayer(BackgroundSpec(), emptyList(), emptyMap())
+        val bg = parseBackground(firstChild(cSld, "bg"), dir, rels, entries, themeColors)
+
+        val placeholders = mutableMapOf<String, PlaceholderDef>()
+        val staticElements = mutableListOf<JSONObject>()
+
+        val spTree = firstChild(cSld, "spTree")
+        if (spTree != null) {
+            extractSpTreeElements(
+                container = spTree,
+                transform = GroupTransform(),
+                baseDir = dir,
+                rels = rels,
+                entries = entries,
+                themeColors = themeColors,
+                placeholders = parentPlaceholders,
+                isTemplate = true,
+                outElements = staticElements,
+                outPlaceholders = placeholders
+            )
+        }
+        return TemplateLayer(bg, staticElements, placeholders)
+    }
+
     private fun parseSlide(
         slideBytes: ByteArray,
+        slideDir: String,
         slideRels: Map<String, String>,
-        entries: Map<String, ByteArray>
+        entries: Map<String, ByteArray>,
+        themeColors: Map<String, String>,
+        masterLayer: TemplateLayer?,
+        layoutLayer: TemplateLayer?,
+        placeholders: Map<String, PlaceholderDef>
     ): JSONObject {
-        val elements = JSONArray()
-        var bgColor: String? = null
-        val parser = newXmlParser(slideBytes)
-        var event = parser.eventType
+        val doc = parseXml(slideBytes) ?: return JSONObject().put("elements", JSONArray())
+        val root = doc.documentElement
+        val showMasterSp = root.getAttribute("showMasterSp") != "0"
 
-        while (event != XmlPullParser.END_DOCUMENT) {
-            if (event == XmlPullParser.START_TAG) {
-                when (parser.name) {
-                    "bg" -> bgColor = parseBackgroundColor(parser)
-                    "sp" -> parseShape(parser)?.let { elements.put(it) }
-                    "pic" -> parsePicture(parser, slideRels, entries)?.let { elements.put(it) }
-                    "graphicFrame" -> parseTableFrame(parser)?.let { elements.put(it) }
-                }
-            }
-            event = parser.next()
+        val cSld = firstChild(root, "cSld")
+        val slideBg = parseBackground(cSld?.let { firstChild(it, "bg") }, slideDir, slideRels, entries, themeColors)
+        val effectiveBg = when {
+            !slideBg.isEmpty -> slideBg
+            layoutLayer != null && !layoutLayer.background.isEmpty -> layoutLayer.background
+            masterLayer != null && !masterLayer.background.isEmpty -> masterLayer.background
+            else -> BackgroundSpec(color = themeColors["bg1"] ?: "#FFFFFF")
         }
+
+        val allElements = mutableListOf<JSONObject>()
+        if (showMasterSp) {
+            masterLayer?.staticElements?.let { allElements.addAll(it) }
+            layoutLayer?.staticElements?.let { allElements.addAll(it) }
+        }
+
+        val spTree = cSld?.let { firstChild(it, "spTree") }
+        if (spTree != null) {
+            extractSpTreeElements(
+                container = spTree,
+                transform = GroupTransform(),
+                baseDir = slideDir,
+                rels = slideRels,
+                entries = entries,
+                themeColors = themeColors,
+                placeholders = placeholders,
+                isTemplate = false,
+                outElements = allElements,
+                outPlaceholders = null
+            )
+        }
+
+        val elementsArr = JSONArray()
+        allElements.forEach { elementsArr.put(it) }
 
         return JSONObject().apply {
-            if (!bgColor.isNullOrBlank()) put("bg", bgColor)
-            put("elements", elements)
+            effectiveBg.color?.let { put("bg", it) }
+            effectiveBg.gradient?.let { put("bgGradient", it) }
+            effectiveBg.imageDataUri?.let { put("bgImage", it) }
+            put("elements", elementsArr)
         }
     }
 
-    private fun parseBackgroundColor(parser: XmlPullParser): String? {
-        var color: String? = null
-        var depth = 1
-        while (depth > 0) {
-            when (parser.next()) {
-                XmlPullParser.START_TAG -> {
-                    depth++
-                    if (parser.name == "srgbClr" && color == null) {
-                        color = parser.getAttributeValue(null, "val")
+    private fun extractSpTreeElements(
+        container: Element,
+        transform: GroupTransform,
+        baseDir: String,
+        rels: Map<String, String>,
+        entries: Map<String, ByteArray>,
+        themeColors: Map<String, String>,
+        placeholders: Map<String, PlaceholderDef>,
+        isTemplate: Boolean,
+        outElements: MutableList<JSONObject>,
+        outPlaceholders: MutableMap<String, PlaceholderDef>?
+    ) {
+        val children = container.childNodes
+        for (i in 0 until children.length) {
+            val node = children.item(i)
+            if (node.nodeType != Node.ELEMENT_NODE) continue
+            val el = node as Element
+            when (localName(el)) {
+                "sp" -> {
+                    val phKey = extractPlaceholderKeys(el)
+                    if (isTemplate && phKey.isNotEmpty()) {
+                        val spPr = firstChild(el, "spPr")
+                        val rect = parseXfrm(spPr?.let { firstChild(it, "xfrm") })?.let { transform.apply(it) }
+                        val txBody = firstChild(el, "txBody")
+                        val bodyPr = txBody?.let { firstChild(it, "bodyPr") }
+                        val anchor = bodyPr?.getAttribute("anchor")?.ifEmpty { null }
+                        val defStyle = extractDefaultTextStyle(txBody, themeColors)
+                        val def = PlaceholderDef(
+                            rect = rect,
+                            defaultFontPt = defStyle.first,
+                            defaultColor = defStyle.second,
+                            defaultAlign = defStyle.third,
+                            anchor = anchor
+                        )
+                        phKey.forEach { k -> outPlaceholders?.put(k, def) }
+                    } else {
+                        parseShape(el, transform, baseDir, rels, entries, themeColors, placeholders)
+                            ?.let { outElements.add(it) }
                     }
                 }
-                XmlPullParser.END_TAG -> depth--
+                "pic" -> {
+                    parsePicture(el, transform, baseDir, rels, entries, placeholders)
+                        ?.let { outElements.add(it) }
+                }
+                "graphicFrame" -> {
+                    if (!isTemplate) {
+                        parseTableFrame(el, transform, themeColors)?.let { outElements.add(it) }
+                    }
+                }
+                "grpSp" -> {
+                    val grpSpPr = firstChild(el, "grpSpPr")
+                    val xfrm = grpSpPr?.let { firstChild(it, "xfrm") }
+                    val childTransform = if (xfrm != null) {
+                        val off = firstChild(xfrm, "off")
+                        val ext = firstChild(xfrm, "ext")
+                        val chOff = firstChild(xfrm, "chOff")
+                        val chExt = firstChild(xfrm, "chExt")
+                        val ox = (off?.getAttribute("x")?.toDoubleOrNull() ?: 0.0) / EMU_PER_PX
+                        val oy = (off?.getAttribute("y")?.toDoubleOrNull() ?: 0.0) / EMU_PER_PX
+                        val ow = (ext?.getAttribute("cx")?.toDoubleOrNull() ?: 0.0) / EMU_PER_PX
+                        val oh = (ext?.getAttribute("cy")?.toDoubleOrNull() ?: 0.0) / EMU_PER_PX
+                        val cox = (chOff?.getAttribute("x")?.toDoubleOrNull() ?: 0.0) / EMU_PER_PX
+                        val coy = (chOff?.getAttribute("y")?.toDoubleOrNull() ?: 0.0) / EMU_PER_PX
+                        val cow = (chExt?.getAttribute("cx")?.toDoubleOrNull() ?: 0.0) / EMU_PER_PX
+                        val coh = (chExt?.getAttribute("cy")?.toDoubleOrNull() ?: 0.0) / EMU_PER_PX
+                        transform.compose(ox, oy, ow, oh, cox, coy, cow, coh)
+                    } else {
+                        transform
+                    }
+                    extractSpTreeElements(
+                        container = el,
+                        transform = childTransform,
+                        baseDir = baseDir,
+                        rels = rels,
+                        entries = entries,
+                        themeColors = themeColors,
+                        placeholders = placeholders,
+                        isTemplate = isTemplate,
+                        outElements = outElements,
+                        outPlaceholders = outPlaceholders
+                    )
+                }
+                "cxnSp" -> {
+                    parseConnector(el, transform, themeColors)?.let { outElements.add(it) }
+                }
             }
         }
-        return color
     }
 
-    private fun parseShape(parser: XmlPullParser): JSONObject? {
-        var x = 40.0
-        var y = 40.0
-        var w = 880.0
-        var h = 200.0
+    private fun parseShape(
+        spEl: Element,
+        transform: GroupTransform,
+        baseDir: String,
+        rels: Map<String, String>,
+        entries: Map<String, ByteArray>,
+        themeColors: Map<String, String>,
+        placeholders: Map<String, PlaceholderDef>
+    ): JSONObject? {
+        val phKeys = extractPlaceholderKeys(spEl)
+        val inherited = phKeys.firstNotNullOfOrNull { placeholders[it] }
+        val phType = extractPlaceholderType(spEl)
+
+        val spPr = firstChild(spEl, "spPr")
+        val ownRect = parseXfrm(spPr?.let { firstChild(it, "xfrm") })?.let { transform.apply(it) }
+        val rect = ownRect ?: inherited?.rect ?: return null
+        if (rect.w <= 0.5 && rect.h <= 0.5) return null
+
+        // Shape fill, gradient, image fill, border, geometry
+        var fillColor: String? = null
+        var fillGradient: String? = null
+        var fillImage: String? = null
+        var borderColor: String? = null
+        var borderWidthPx = 0.0
+        var geom = "rect"
+
+        if (spPr != null) {
+            firstChild(spPr, "prstGeom")?.getAttribute("prst")?.takeIf { it.isNotEmpty() }?.let {
+                geom = it
+            }
+            if (firstChild(spPr, "noFill") == null) {
+                firstChild(spPr, "solidFill")?.let { fillColor = resolveColorFromContainer(it, themeColors) }
+                firstChild(spPr, "gradFill")?.let { fillGradient = parseGradientCss(it, themeColors) }
+                firstChild(spPr, "blipFill")?.let { fillImage = resolveBlipDataUri(it, baseDir, rels, entries) }
+            }
+            firstChild(spPr, "ln")?.let { ln ->
+                if (firstChild(ln, "noFill") == null) {
+                    val wEmu = ln.getAttribute("w").toDoubleOrNull() ?: 12700.0
+                    borderWidthPx = (wEmu / EMU_PER_PX).coerceIn(1.0, 12.0)
+                    firstChild(ln, "solidFill")?.let { borderColor = resolveColorFromContainer(it, themeColors) }
+                }
+            }
+        }
+
+        // Check <p:style> fallback fill/font color if spPr didn't explicitly specify fill/noFill
+        val styleEl = firstChild(spEl, "style")
+        if (fillColor == null && fillGradient == null && fillImage == null &&
+            spPr?.let { firstChild(it, "noFill") } == null && styleEl != null
+        ) {
+            val fillRef = firstChild(styleEl, "fillRef")
+            val idx = fillRef?.getAttribute("idx")?.toIntOrNull() ?: 0
+            if (idx > 0 && fillRef != null) {
+                fillColor = resolveColorFromContainer(fillRef, themeColors)
+            }
+        }
+        val styleFontColor = styleEl?.let { firstChild(it, "fontRef") }
+            ?.let { resolveColorFromContainer(it, themeColors) }
+
+        val defaultSizePt = inherited?.defaultFontPt ?: when (phType) {
+            "title", "ctrTitle" -> 34.0
+            "subTitle" -> 22.0
+            "body", "obj" -> 18.0
+            "ftr", "dt", "sldNum" -> 12.0
+            else -> 16.0
+        }
+        val defaultTextColor = inherited?.defaultColor ?: styleFontColor
+
+        val txBody = firstChild(spEl, "txBody")
+        val bodyPr = txBody?.let { firstChild(it, "bodyPr") }
+        val anchor = bodyPr?.getAttribute("anchor")?.ifEmpty { null } ?: inherited?.anchor
+        val paragraphs = if (txBody != null) {
+            parseTextBody(txBody, themeColors, defaultSizePt, defaultTextColor, inherited?.defaultAlign)
+        } else {
+            JSONArray()
+        }
+
+        val hasVisual = fillColor != null || fillGradient != null || fillImage != null || borderColor != null
+        if (paragraphs.length() == 0 && !hasVisual) return null
+
+        return JSONObject().apply {
+            put("type", "shape")
+            put("x", rect.x)
+            put("y", rect.y)
+            put("w", rect.w)
+            put("h", rect.h)
+            if (rect.rotDeg != 0.0) put("rot", rect.rotDeg)
+            if (geom != "rect") put("geom", geom)
+            fillColor?.let { put("fill", it) }
+            fillGradient?.let { put("grad", it) }
+            fillImage?.let { put("bgImg", it) }
+            if (borderColor != null && borderWidthPx > 0.0) {
+                put("borderColor", borderColor)
+                put("borderWidth", borderWidthPx)
+            }
+            anchor?.let { put("anchor", it) }
+            if (paragraphs.length() > 0) put("paragraphs", paragraphs)
+        }
+    }
+
+    private fun parseConnector(
+        cxnEl: Element,
+        transform: GroupTransform,
+        themeColors: Map<String, String>
+    ): JSONObject? {
+        val spPr = firstChild(cxnEl, "spPr") ?: return null
+        val rect = parseXfrm(firstChild(spPr, "xfrm"))?.let { transform.apply(it) } ?: return null
+        val ln = firstChild(spPr, "ln")
+        val color = ln?.let { firstChild(it, "solidFill") }?.let { resolveColorFromContainer(it, themeColors) }
+            ?: firstChild(cxnEl, "style")?.let { firstChild(it, "lnRef") }?.let { resolveColorFromContainer(it, themeColors) }
+            ?: "#94A3B8"
+        val wPx = ((ln?.getAttribute("w")?.toDoubleOrNull() ?: 12700.0) / EMU_PER_PX).coerceIn(1.0, 8.0)
+
+        return JSONObject().apply {
+            put("type", "shape")
+            put("x", rect.x)
+            put("y", rect.y)
+            put("w", rect.w.coerceAtLeast(wPx))
+            put("h", rect.h.coerceAtLeast(wPx))
+            if (rect.rotDeg != 0.0) put("rot", rect.rotDeg)
+            put("fill", color)
+        }
+    }
+
+    private fun parseTextBody(
+        txBody: Element,
+        themeColors: Map<String, String>,
+        defaultSizePt: Double,
+        defaultColor: String?,
+        defaultAlign: String?
+    ): JSONArray {
         val paragraphs = JSONArray()
+        val children = txBody.childNodes
+        for (i in 0 until children.length) {
+            val node = children.item(i)
+            if (node.nodeType != Node.ELEMENT_NODE) continue
+            val pEl = node as Element
+            if (localName(pEl) != "p") continue
 
-        var inParagraph = false
-        var currentRuns = JSONArray()
-        var currentAlign: String? = null
-        var currentBullet = false
+            val pPr = firstChild(pEl, "pPr")
+            val align = when (pPr?.getAttribute("algn")) {
+                "ctr" -> "center"
+                "r" -> "right"
+                "just" -> "justify"
+                "l" -> "left"
+                else -> defaultAlign
+            }
+            val lvl = pPr?.getAttribute("lvl")?.toIntOrNull() ?: 0
+            val hasBullet = pPr != null && (firstChild(pPr, "buChar") != null || firstChild(pPr, "buAutoNum") != null) &&
+                firstChild(pPr, "buNone") == null
+            val bulletChar = pPr?.let { firstChild(it, "buChar") }?.getAttribute("char")?.ifEmpty { "•" } ?: "•"
 
-        var inRun = false
-        var runBold = false
-        var runItalic = false
-        var runSizePt: Double? = null
-        var runColor: String? = null
-        var inRPr = false
+            val pDefRPr = pPr?.let { firstChild(it, "defRPr") }
+            val pDefSize = pDefRPr?.getAttribute("sz")?.toDoubleOrNull()?.div(100.0) ?: defaultSizePt
+            val pDefColor = pDefRPr?.let { firstChild(it, "solidFill") }
+                ?.let { resolveColorFromContainer(it, themeColors) } ?: defaultColor
 
-        var depth = 1
-        while (depth > 0) {
-            val event = parser.next()
-            when (event) {
-                XmlPullParser.START_TAG -> {
-                    depth++
-                    when (parser.name) {
-                        "off" -> {
-                            parser.getAttributeValue(null, "x")?.toDoubleOrNull()?.let { x = it / EMU_PER_PX }
-                            parser.getAttributeValue(null, "y")?.toDoubleOrNull()?.let { y = it / EMU_PER_PX }
-                        }
-                        "ext" -> {
-                            parser.getAttributeValue(null, "cx")?.toDoubleOrNull()?.let { w = it / EMU_PER_PX }
-                            parser.getAttributeValue(null, "cy")?.toDoubleOrNull()?.let { h = it / EMU_PER_PX }
-                        }
-                        "p" -> {
-                            inParagraph = true
-                            currentRuns = JSONArray()
-                            currentAlign = null
-                            currentBullet = false
-                        }
-                        "pPr" -> if (inParagraph) {
-                            currentAlign = when (parser.getAttributeValue(null, "algn")) {
-                                "ctr" -> "center"
-                                "r" -> "right"
-                                "just" -> "justify"
-                                else -> null
-                            }
-                        }
-                        "buChar", "buAutoNum" -> if (inParagraph) currentBullet = true
-                        "buNone" -> if (inParagraph) currentBullet = false
-                        "r", "fld" -> if (inParagraph) {
-                            inRun = true
-                            runBold = false
-                            runItalic = false
-                            runSizePt = null
-                            runColor = null
-                        }
-                        "rPr" -> if (inRun) {
-                            inRPr = true
-                            runBold = parser.getAttributeValue(null, "b") == "1"
-                            runItalic = parser.getAttributeValue(null, "i") == "1"
-                            parser.getAttributeValue(null, "sz")?.toDoubleOrNull()?.let {
-                                runSizePt = it / 100.0
-                            }
-                        }
-                        "srgbClr" -> if (inRPr) {
-                            runColor = parser.getAttributeValue(null, "val")
-                        }
-                        "t" -> if (inRun) {
-                            val text = parser.nextText()
-                            depth-- // nextText consumes END_TAG
-                            if (text.isNotEmpty()) {
-                                currentRuns.put(
-                                    JSONObject().apply {
-                                        put("text", text)
-                                        if (runBold) put("bold", true)
-                                        if (runItalic) put("italic", true)
-                                        if (runSizePt != null) put("sizePt", runSizePt)
-                                        if (runColor != null) put("color", runColor)
-                                    }
-                                )
-                            }
+            val runs = JSONArray()
+            val pKids = pEl.childNodes
+            for (j in 0 until pKids.length) {
+                val kn = pKids.item(j)
+                if (kn.nodeType != Node.ELEMENT_NODE) continue
+                val kel = kn as Element
+                when (localName(kel)) {
+                    "r", "fld" -> {
+                        val text = firstChild(kel, "t")?.textContent.orEmpty()
+                        if (text.isNotEmpty()) {
+                            val rPr = firstChild(kel, "rPr")
+                            val bold = rPr?.getAttribute("b") == "1"
+                            val italic = rPr?.getAttribute("i") == "1"
+                            val sizePt = rPr?.getAttribute("sz")?.toDoubleOrNull()?.div(100.0) ?: pDefSize
+                            val color = rPr?.let { firstChild(it, "solidFill") }
+                                ?.let { resolveColorFromContainer(it, themeColors) } ?: pDefColor
+                            runs.put(
+                                JSONObject().apply {
+                                    put("text", text)
+                                    if (bold) put("bold", true)
+                                    if (italic) put("italic", true)
+                                    put("sizePt", sizePt)
+                                    if (color != null) put("color", color)
+                                }
+                            )
                         }
                     }
-                }
-                XmlPullParser.END_TAG -> {
-                    when (parser.name) {
-                        "rPr" -> inRPr = false
-                        "r", "fld" -> inRun = false
-                        "p" -> {
-                            if (currentRuns.length() > 0) {
-                                paragraphs.put(
-                                    JSONObject().apply {
-                                        put("runs", currentRuns)
-                                        if (currentAlign != null) put("align", currentAlign)
-                                        if (currentBullet) put("bullet", true)
-                                    }
-                                )
-                            }
-                            inParagraph = false
-                        }
+                    "br" -> {
+                        runs.put(JSONObject().apply { put("br", true) })
                     }
-                    depth--
                 }
             }
-        }
 
-        if (paragraphs.length() == 0) return null
-        return JSONObject().apply {
-            put("type", "text")
-            put("x", x)
-            put("y", y)
-            put("w", w)
-            put("h", h)
-            put("paragraphs", paragraphs)
+            if (runs.length() > 0) {
+                paragraphs.put(
+                    JSONObject().apply {
+                        put("runs", runs)
+                        if (align != null) put("align", align)
+                        if (hasBullet) {
+                            put("bullet", true)
+                            put("bulletChar", bulletChar)
+                        }
+                        if (lvl > 0) put("lvl", lvl)
+                    }
+                )
+            }
         }
+        return paragraphs
     }
 
     private fun parsePicture(
-        parser: XmlPullParser,
-        slideRels: Map<String, String>,
-        entries: Map<String, ByteArray>
+        picEl: Element,
+        transform: GroupTransform,
+        baseDir: String,
+        rels: Map<String, String>,
+        entries: Map<String, ByteArray>,
+        placeholders: Map<String, PlaceholderDef>
     ): JSONObject? {
-        var x = 0.0
-        var y = 0.0
-        var w = 400.0
-        var h = 300.0
-        var embedId: String? = null
+        val spPr = firstChild(picEl, "spPr")
+        val phKeys = extractPlaceholderKeys(picEl)
+        val inherited = phKeys.firstNotNullOfOrNull { placeholders[it] }
+        val rect = parseXfrm(spPr?.let { firstChild(it, "xfrm") })?.let { transform.apply(it) }
+            ?: inherited?.rect ?: return null
+        val blipFill = firstChild(picEl, "blipFill") ?: return null
+        val dataUri = resolveBlipDataUri(blipFill, baseDir, rels, entries) ?: return null
 
-        var depth = 1
-        while (depth > 0) {
-            val event = parser.next()
-            when (event) {
-                XmlPullParser.START_TAG -> {
-                    depth++
-                    when (parser.name) {
-                        "blip" -> embedId = findRelationshipAttr(parser, "embed")
-                        "off" -> {
-                            parser.getAttributeValue(null, "x")?.toDoubleOrNull()?.let { x = it / EMU_PER_PX }
-                            parser.getAttributeValue(null, "y")?.toDoubleOrNull()?.let { y = it / EMU_PER_PX }
-                        }
-                        "ext" -> {
-                            parser.getAttributeValue(null, "cx")?.toDoubleOrNull()?.let { w = it / EMU_PER_PX }
-                            parser.getAttributeValue(null, "cy")?.toDoubleOrNull()?.let { h = it / EMU_PER_PX }
-                        }
+        return JSONObject().apply {
+            put("type", "image")
+            put("x", rect.x)
+            put("y", rect.y)
+            put("w", rect.w)
+            put("h", rect.h)
+            if (rect.rotDeg != 0.0) put("rot", rect.rotDeg)
+            put("src", dataUri)
+        }
+    }
+
+    private fun parseTableFrame(
+        frameEl: Element,
+        transform: GroupTransform,
+        themeColors: Map<String, String>
+    ): JSONObject? {
+        val tbl = firstDescendant(frameEl, "tbl") ?: return null
+        val xfrm = firstChild(frameEl, "xfrm")
+        val rect = parseXfrm(xfrm)?.let { transform.apply(it) } ?: RectD(40.0, 80.0, 880.0, 300.0)
+
+        val rows = JSONArray()
+        forEachDirectChild(tbl, "tr") { tr ->
+            val rowArr = JSONArray()
+            forEachDirectChild(tr, "tc") { tc ->
+                val sb = StringBuilder()
+                forEachDescendant(tc, "t") { t -> sb.append(t.textContent.orEmpty()) }
+                val tcPr = firstChild(tc, "tcPr")
+                val bg = tcPr?.let { firstChild(it, "solidFill") }?.let { resolveColorFromContainer(it, themeColors) }
+                rowArr.put(
+                    JSONObject().apply {
+                        put("text", sb.toString().trim())
+                        if (bg != null) put("bg", bg)
                     }
-                }
-                XmlPullParser.END_TAG -> depth--
+                )
             }
+            if (rowArr.length() > 0) rows.put(rowArr)
         }
 
-        val target = embedId?.let { slideRels[it] } ?: return null
-        val mediaPath = normalizePptPath("ppt/slides/", target).lowercase()
+        if (rows.length() == 0) return null
+        return JSONObject().apply {
+            put("type", "table")
+            put("x", rect.x)
+            put("y", rect.y)
+            put("w", rect.w)
+            put("rows", rows)
+        }
+    }
+
+    private fun parseBackground(
+        bgEl: Element?,
+        baseDir: String,
+        rels: Map<String, String>,
+        entries: Map<String, ByteArray>,
+        themeColors: Map<String, String>
+    ): BackgroundSpec {
+        if (bgEl == null) return BackgroundSpec()
+        val bgPr = firstChild(bgEl, "bgPr")
+        if (bgPr != null) {
+            val solid = firstChild(bgPr, "solidFill")?.let { resolveColorFromContainer(it, themeColors) }
+            val grad = firstChild(bgPr, "gradFill")?.let { parseGradientCss(it, themeColors) }
+            val img = firstChild(bgPr, "blipFill")?.let { resolveBlipDataUri(it, baseDir, rels, entries) }
+            return BackgroundSpec(color = solid, gradient = grad, imageDataUri = img)
+        }
+        val bgRef = firstChild(bgEl, "bgRef")
+        if (bgRef != null) {
+            val color = resolveColorFromContainer(bgRef, themeColors)
+            return BackgroundSpec(color = color)
+        }
+        return BackgroundSpec()
+    }
+
+    private fun resolveBlipDataUri(
+        blipFillEl: Element,
+        baseDir: String,
+        rels: Map<String, String>,
+        entries: Map<String, ByteArray>
+    ): String? {
+        val blip = firstChild(blipFillEl, "blip") ?: return null
+        val embedId = findRelationshipAttr(blip, "embed") ?: return null
+        val target = rels[embedId] ?: return null
+        val mediaPath = normalizePptPath(baseDir, target).lowercase()
         val mediaBytes = entries[mediaPath] ?: return null
         val mime = when (mediaPath.substringAfterLast('.')) {
             "png" -> "image/png"
@@ -345,89 +751,200 @@ object PptxParser {
             "svg" -> "image/svg+xml"
             else -> "image/png"
         }
-        val dataUri = "data:$mime;base64," + Base64.encodeToString(mediaBytes, Base64.NO_WRAP)
-        return JSONObject().apply {
-            put("type", "image")
-            put("x", x)
-            put("y", y)
-            put("w", w)
-            put("h", h)
-            put("src", dataUri)
-        }
+        return "data:$mime;base64," + Base64.encodeToString(mediaBytes, Base64.NO_WRAP)
     }
 
-    private fun parseTableFrame(parser: XmlPullParser): JSONObject? {
-        var x = 40.0
-        var y = 80.0
-        var w = 880.0
-        val rows = JSONArray()
-        var currentRow: JSONArray? = null
-        var currentCellText: StringBuilder? = null
-
-        var depth = 1
-        while (depth > 0) {
-            val event = parser.next()
-            when (event) {
-                XmlPullParser.START_TAG -> {
-                    depth++
-                    when (parser.name) {
-                        "off" -> {
-                            parser.getAttributeValue(null, "x")?.toDoubleOrNull()?.let { x = it / EMU_PER_PX }
-                            parser.getAttributeValue(null, "y")?.toDoubleOrNull()?.let { y = it / EMU_PER_PX }
-                        }
-                        "ext" -> {
-                            parser.getAttributeValue(null, "cx")?.toDoubleOrNull()?.let { w = it / EMU_PER_PX }
-                        }
-                        "tr" -> currentRow = JSONArray()
-                        "tc" -> currentCellText = StringBuilder()
-                        "t" -> if (currentCellText != null) {
-                            currentCellText.append(parser.nextText())
-                            depth--
-                        }
-                    }
-                }
-                XmlPullParser.END_TAG -> {
-                    when (parser.name) {
-                        "tc" -> {
-                            currentRow?.put(currentCellText?.toString()?.trim().orEmpty())
-                            currentCellText = null
-                        }
-                        "tr" -> {
-                            currentRow?.let { rows.put(it) }
-                            currentRow = null
-                        }
-                    }
-                    depth--
+    private fun parseThemeColors(entries: Map<String, ByteArray>): Map<String, String> {
+        val map = mutableMapOf(
+            "dk1" to "#000000",
+            "lt1" to "#FFFFFF",
+            "dk2" to "#1F2937",
+            "lt2" to "#F3F4F6",
+            "accent1" to "#2563EB",
+            "accent2" to "#EA580C",
+            "accent3" to "#64748B",
+            "accent4" to "#CA8A04",
+            "accent5" to "#0284C7",
+            "accent6" to "#16A34A"
+        )
+        val themePath = entries.keys.firstOrNull { it.startsWith("ppt/theme/theme") && it.endsWith(".xml") }
+        val bytes = themePath?.let { entries[it] }
+        if (bytes != null) {
+            val doc = parseXml(bytes)
+            val clrScheme = doc?.let { firstDescendant(it.documentElement, "clrScheme") }
+            if (clrScheme != null) {
+                val children = clrScheme.childNodes
+                for (i in 0 until children.length) {
+                    val n = children.item(i)
+                    if (n.nodeType != Node.ELEMENT_NODE) continue
+                    val el = n as Element
+                    val name = localName(el)
+                    val srgb = firstChild(el, "srgbClr")?.getAttribute("val")
+                    val sys = firstChild(el, "sysClr")?.getAttribute("lastClr")
+                    val hex = (srgb?.ifEmpty { null } ?: sys?.ifEmpty { null })
+                    if (hex != null) map[name] = "#$hex"
                 }
             }
         }
+        // Standard OOXML aliases
+        map["tx1"] = map["dk1"] ?: "#000000"
+        map["bg1"] = map["lt1"] ?: "#FFFFFF"
+        map["tx2"] = map["dk2"] ?: "#1F2937"
+        map["bg2"] = map["lt2"] ?: "#F3F4F6"
+        return map
+    }
 
-        if (rows.length() == 0) return null
-        return JSONObject().apply {
-            put("type", "table")
-            put("x", x)
-            put("y", y)
-            put("w", w)
-            put("rows", rows)
+    private fun resolveColorFromContainer(container: Element, themeColors: Map<String, String>): String? {
+        val colorEl = firstChild(container, "srgbClr")
+            ?: firstChild(container, "schemeClr")
+            ?: firstChild(container, "sysClr")
+            ?: return null
+
+        val baseHex = when (localName(colorEl)) {
+            "srgbClr" -> colorEl.getAttribute("val").takeIf { it.length == 6 }?.let { "#$it" }
+            "sysClr" -> colorEl.getAttribute("lastClr").takeIf { it.length == 6 }?.let { "#$it" }
+            "schemeClr" -> themeColors[colorEl.getAttribute("val")]
+            else -> null
+        } ?: return null
+
+        return applyColorTransforms(baseHex, colorEl)
+    }
+
+    private fun applyColorTransforms(hex: String, colorEl: Element): String {
+        val clean = hex.removePrefix("#")
+        if (clean.length != 6) return hex
+        var r = clean.substring(0, 2).toIntOrNull(16) ?: return hex
+        var g = clean.substring(2, 4).toIntOrNull(16) ?: return hex
+        var b = clean.substring(4, 6).toIntOrNull(16) ?: return hex
+        var alpha = 1.0
+
+        val lumMod = firstChild(colorEl, "lumMod")?.getAttribute("val")?.toDoubleOrNull()?.div(100000.0)
+        val lumOff = firstChild(colorEl, "lumOff")?.getAttribute("val")?.toDoubleOrNull()?.div(100000.0)
+        val tint = firstChild(colorEl, "tint")?.getAttribute("val")?.toDoubleOrNull()?.div(100000.0)
+        val shade = firstChild(colorEl, "shade")?.getAttribute("val")?.toDoubleOrNull()?.div(100000.0)
+        val alphaVal = firstChild(colorEl, "alpha")?.getAttribute("val")?.toDoubleOrNull()?.div(100000.0)
+
+        if (tint != null) {
+            r = (r * tint + 255.0 * (1.0 - tint)).roundToInt().coerceIn(0, 255)
+            g = (g * tint + 255.0 * (1.0 - tint)).roundToInt().coerceIn(0, 255)
+            b = (b * tint + 255.0 * (1.0 - tint)).roundToInt().coerceIn(0, 255)
+        }
+        if (shade != null) {
+            r = (r * shade).roundToInt().coerceIn(0, 255)
+            g = (g * shade).roundToInt().coerceIn(0, 255)
+            b = (b * shade).roundToInt().coerceIn(0, 255)
+        }
+        if (lumMod != null || lumOff != null) {
+            val m = lumMod ?: 1.0
+            val o = (lumOff ?: 0.0) * 255.0
+            r = (r * m + o).roundToInt().coerceIn(0, 255)
+            g = (g * m + o).roundToInt().coerceIn(0, 255)
+            b = (b * m + o).roundToInt().coerceIn(0, 255)
+        }
+        if (alphaVal != null) {
+            alpha = alphaVal.coerceIn(0.0, 1.0)
+        }
+
+        return if (alpha < 0.99) {
+            String.format(Locale.US, "rgba(%d,%d,%d,%.2f)", r, g, b, alpha)
+        } else {
+            String.format(Locale.US, "#%02X%02X%02X", r, g, b)
         }
     }
+
+    private fun parseGradientCss(gradEl: Element, themeColors: Map<String, String>): String? {
+        val gsLst = firstChild(gradEl, "gsLst") ?: return null
+        val stops = mutableListOf<Pair<Double, String>>()
+        forEachDirectChild(gsLst, "gs") { gs ->
+            val pos = (gs.getAttribute("pos").toDoubleOrNull() ?: 0.0) / 1000.0
+            val color = resolveColorFromContainer(gs, themeColors)
+            if (color != null) stops.add(pos to color)
+        }
+        if (stops.size < 2) return null
+        stops.sortBy { it.first }
+        val angEmu = firstChild(gradEl, "lin")?.getAttribute("ang")?.toDoubleOrNull() ?: 5400000.0
+        val deg = ((angEmu / 60000.0) + 90.0) % 360.0
+        val stopStr = stops.joinToString(", ") { (p, c) -> "$c ${p.roundToInt()}%" }
+        return "linear-gradient(${deg.roundToInt()}deg, $stopStr)"
+    }
+
+    private fun parseXfrm(xfrm: Element?): RectD? {
+        if (xfrm == null) return null
+        val off = firstChild(xfrm, "off") ?: return null
+        val ext = firstChild(xfrm, "ext") ?: return null
+        val x = off.getAttribute("x").toDoubleOrNull() ?: return null
+        val y = off.getAttribute("y").toDoubleOrNull() ?: return null
+        val cx = ext.getAttribute("cx").toDoubleOrNull() ?: return null
+        val cy = ext.getAttribute("cy").toDoubleOrNull() ?: return null
+        val rot = (xfrm.getAttribute("rot").toDoubleOrNull() ?: 0.0) / 60000.0
+        return RectD(x / EMU_PER_PX, y / EMU_PER_PX, cx / EMU_PER_PX, cy / EMU_PER_PX, rot)
+    }
+
+    private fun extractPlaceholderKeys(el: Element): List<String> {
+        val ph = firstDescendant(el, "ph") ?: return emptyList()
+        val type = ph.getAttribute("type").ifEmpty { "" }
+        val idx = ph.getAttribute("idx").ifEmpty { "" }
+        val keys = mutableListOf<String>()
+        if (idx.isNotEmpty() && type.isNotEmpty()) keys.add("type:$type|idx:$idx")
+        if (idx.isNotEmpty()) keys.add("idx:$idx")
+        if (type.isNotEmpty()) keys.add("type:$type")
+        return keys
+    }
+
+    private fun extractPlaceholderType(el: Element): String {
+        return firstDescendant(el, "ph")?.getAttribute("type").orEmpty()
+    }
+
+    private fun extractDefaultTextStyle(
+        txBody: Element?,
+        themeColors: Map<String, String>
+    ): Triple<Double?, String?, String?> {
+        if (txBody == null) return Triple(null, null, null)
+        val lstStyle = firstChild(txBody, "lstStyle")
+        val lvl1pPr = lstStyle?.let { firstChild(it, "lvl1pPr") }
+        val defRPr = lvl1pPr?.let { firstChild(it, "defRPr") }
+        val sz = defRPr?.getAttribute("sz")?.toDoubleOrNull()?.div(100.0)
+        val color = defRPr?.let { firstChild(it, "solidFill") }?.let { resolveColorFromContainer(it, themeColors) }
+        val align = when (lvl1pPr?.getAttribute("algn")) {
+            "ctr" -> "center"
+            "r" -> "right"
+            "just" -> "justify"
+            "l" -> "left"
+            else -> null
+        }
+        return Triple(sz, color, align)
+    }
+
+    private data class RelItem(val id: String, val type: String, val target: String)
 
     private fun parseRelationships(bytes: ByteArray?): Map<String, String> {
-        if (bytes == null) return emptyMap()
-        val map = mutableMapOf<String, String>()
-        val parser = newXmlParser(bytes)
-        var event = parser.eventType
-        while (event != XmlPullParser.END_DOCUMENT) {
-            if (event == XmlPullParser.START_TAG && parser.name == "Relationship") {
-                val id = parser.getAttributeValue(null, "Id")
-                val target = parser.getAttributeValue(null, "Target")
-                if (!id.isNullOrBlank() && !target.isNullOrBlank()) {
-                    map[id] = target
-                }
+        return parseRelationshipsByType(bytes).associate { it.id to it.target }
+    }
+
+    private fun parseRelationshipsByType(bytes: ByteArray?): List<RelItem> {
+        if (bytes == null) return emptyList()
+        val doc = parseXml(bytes) ?: return emptyList()
+        val list = mutableListOf<RelItem>()
+        forEachDescendant(doc.documentElement, "Relationship") { el ->
+            val id = el.getAttribute("Id")
+            val type = el.getAttribute("Type")
+            val target = el.getAttribute("Target")
+            if (id.isNotBlank() && target.isNotBlank()) {
+                list.add(RelItem(id, type, target))
             }
-            event = parser.next()
         }
-        return map
+        return list
+    }
+
+    private fun relsPathFor(xmlPath: String): String {
+        val dir = parentDirOf(xmlPath)
+        val fileName = xmlPath.substringAfterLast('/')
+        return "${dir}_rels/$fileName.rels"
+    }
+
+    private fun parentDirOf(path: String): String {
+        val idx = path.lastIndexOf('/')
+        return if (idx >= 0) path.substring(0, idx + 1) else ""
     }
 
     private fun normalizePptPath(baseDir: String, target: String): String {
@@ -444,29 +961,76 @@ object PptxParser {
         return parts.joinToString("/")
     }
 
-    /**
-     * Prefers the namespaced OOXML relationship attribute (e.g. r:id or r:embed) over any
-     * non-namespaced attribute with the same local name (such as numeric slide id="256").
-     */
-    private fun findRelationshipAttr(parser: XmlPullParser, localName: String): String? {
+    private fun findRelationshipAttr(el: Element, localAttrName: String): String? {
+        val attrs = el.attributes
         var fallback: String? = null
-        for (i in 0 until parser.attributeCount) {
-            if (parser.getAttributeName(i) == localName) {
-                val ns = parser.getAttributeNamespace(i).orEmpty()
-                val value = parser.getAttributeValue(i)
-                if (ns.contains("relationships") || ns.isNotEmpty()) {
-                    return value
+        for (i in 0 until attrs.length) {
+            val a = attrs.item(i)
+            val name = a.localName ?: a.nodeName.substringAfter(':')
+            if (name == localAttrName) {
+                val ns = a.namespaceURI.orEmpty()
+                if (ns.contains("relationships") || ns.isNotEmpty() || a.nodeName.contains(':')) {
+                    return a.nodeValue
                 }
-                fallback = value
+                fallback = a.nodeValue
             }
         }
         return fallback
     }
 
-    private fun newXmlParser(bytes: ByteArray): XmlPullParser {
-        val factory = XmlPullParserFactory.newInstance().apply { isNamespaceAware = true }
-        return factory.newPullParser().apply {
-            setInput(ByteArrayInputStream(bytes), "UTF-8")
+    private fun parseXml(bytes: ByteArray) = runCatching {
+        val factory = DocumentBuilderFactory.newInstance().apply {
+            isNamespaceAware = true
+        }
+        factory.newDocumentBuilder().parse(ByteArrayInputStream(bytes))
+    }.getOrNull()
+
+    private fun localName(el: Element): String {
+        return el.localName ?: el.tagName.substringAfter(':')
+    }
+
+    private fun firstChild(parent: Element, name: String): Element? {
+        val nodes = parent.childNodes
+        for (i in 0 until nodes.length) {
+            val n = nodes.item(i)
+            if (n.nodeType == Node.ELEMENT_NODE && localName(n as Element) == name) {
+                return n
+            }
+        }
+        return null
+    }
+
+    private fun forEachDirectChild(parent: Element, name: String, block: (Element) -> Unit) {
+        val nodes = parent.childNodes
+        for (i in 0 until nodes.length) {
+            val n = nodes.item(i)
+            if (n.nodeType == Node.ELEMENT_NODE && localName(n as Element) == name) {
+                block(n)
+            }
+        }
+    }
+
+    private fun firstDescendant(parent: Element, name: String): Element? {
+        val nodes = parent.childNodes
+        for (i in 0 until nodes.length) {
+            val n = nodes.item(i)
+            if (n.nodeType != Node.ELEMENT_NODE) continue
+            val el = n as Element
+            if (localName(el) == name) return el
+            val found = firstDescendant(el, name)
+            if (found != null) return found
+        }
+        return null
+    }
+
+    private fun forEachDescendant(parent: Element, name: String, block: (Element) -> Unit) {
+        val nodes = parent.childNodes
+        for (i in 0 until nodes.length) {
+            val n = nodes.item(i)
+            if (n.nodeType != Node.ELEMENT_NODE) continue
+            val el = n as Element
+            if (localName(el) == name) block(el)
+            forEachDescendant(el, name, block)
         }
     }
 }

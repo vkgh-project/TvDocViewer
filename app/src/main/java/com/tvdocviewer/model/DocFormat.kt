@@ -19,7 +19,7 @@ enum class DocFormat(val label: String, val badgeColorRes: Int) {
                 name.endsWith(".pdf") -> return PDF
                 name.endsWith(".pptx") -> return PPTX
                 name.endsWith(".md") || name.endsWith(".markdown") -> return MARKDOWN
-                name.endsWith(".html") || name.endsWith(".htm") -> return HTML
+                name.endsWith(".html") || name.endsWith(".htm") || name.endsWith(".xhtml") -> return HTML
             }
 
             val mime = (explicitMime ?: context.contentResolver.getType(uri))?.lowercase().orEmpty()

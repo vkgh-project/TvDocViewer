@@ -8,6 +8,7 @@ import android.view.KeyEvent
 import android.view.View
 import android.webkit.JavascriptInterface
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.appcompat.app.AppCompatActivity
@@ -42,6 +43,7 @@ class ViewerActivity : AppCompatActivity() {
     private var pptxCurrentSlide: Int = 0
     private var pptxZoom: Float = 1.0f
     private var htmlTextZoom: Int = 100
+    private var htmlDarkMode: Boolean = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -185,11 +187,72 @@ class ViewerActivity : AppCompatActivity() {
     private fun loadHtml(uri: Uri) {
         binding.pdfImageView.visibility = View.GONE
         binding.docWebView.visibility = View.VISIBLE
-        binding.btnHudPrev.visibility = View.GONE
-        binding.btnHudNext.visibility = View.GONE
-        binding.btnHudTheme.visibility = View.GONE
-        binding.docWebView.settings.loadWithOverviewMode = true
+        binding.btnHudPrev.visibility = View.VISIBLE
+        binding.btnHudNext.visibility = View.VISIBLE
+        binding.btnHudTheme.visibility = View.VISIBLE
+        binding.docWebView.settings.domStorageEnabled = true
+        binding.docWebView.settings.loadWithOverviewMode = false
         binding.docWebView.settings.textZoom = htmlTextZoom
+        htmlDarkMode = false
+
+        val localFile = if (uri.scheme == "file" && !uri.path.isNullOrBlank()) File(uri.path!!) else null
+        val baseDir = localFile?.parentFile
+        val baseHost = "local.tvdoc"
+
+        binding.docWebView.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                val url = request?.url ?: return false
+                val scheme = url.scheme?.lowercase()
+                if (scheme == "http" || scheme == "https") {
+                    // Allow navigation only to local files served under local.tvdoc
+                    return url.host != baseHost
+                }
+                return false
+            }
+
+            override fun shouldInterceptRequest(
+                view: WebView?,
+                request: WebResourceRequest?
+            ): WebResourceResponse? {
+                val url = request?.url ?: return null
+                if (url.host == baseHost && baseDir != null) {
+                    val relPath = Uri.decode(url.path ?: "").trimStart('/')
+                    if (relPath.isNotEmpty()) {
+                        val target = File(baseDir, relPath)
+                        val canonicalBase = runCatching { baseDir.canonicalPath }.getOrNull()
+                        val canonicalTarget = runCatching { target.canonicalPath }.getOrNull()
+                        if (canonicalBase != null && canonicalTarget != null &&
+                            canonicalTarget.startsWith(canonicalBase) && target.isFile
+                        ) {
+                            val mime = guessMimeType(target.name)
+                            val encoding = if (mime.startsWith("text/") || mime.contains("javascript") ||
+                                mime.contains("json") || mime.contains("xml")
+                            ) "UTF-8" else null
+                            return runCatching {
+                                WebResourceResponse(mime, encoding, FileInputStream(target))
+                            }.getOrNull()
+                        }
+                    }
+                }
+                // Block external network requests to keep 100% offline
+                val scheme = url.scheme?.lowercase()
+                if (scheme == "http" || scheme == "https") {
+                    return WebResourceResponse("text/plain", "UTF-8", "".byteInputStream())
+                }
+                return super.shouldInterceptRequest(view, request)
+            }
+
+            override fun onPageFinished(view: WebView?, url: String?) {
+                if (htmlDarkMode) applyHtmlDarkMode(true)
+            }
+        }
+
+        if (localFile != null && localFile.isFile) {
+            binding.progressBar.visibility = View.GONE
+            val encodedName = Uri.encode(localFile.name)
+            binding.docWebView.loadUrl("https://$baseHost/$encodedName")
+            return
+        }
 
         scope.launch {
             val html = withContext(Dispatchers.IO) {
@@ -203,13 +266,54 @@ class ViewerActivity : AppCompatActivity() {
                 return@launch
             }
             binding.docWebView.loadDataWithBaseURL(
-                "https://local.invalid/",
+                "https://$baseHost/",
                 html,
                 "text/html",
                 "UTF-8",
                 null
             )
         }
+    }
+
+    private fun guessMimeType(fileName: String): String {
+        return when (fileName.substringAfterLast('.', "").lowercase()) {
+            "html", "htm", "xhtml" -> "text/html"
+            "css" -> "text/css"
+            "js", "mjs" -> "application/javascript"
+            "json" -> "application/json"
+            "svg" -> "image/svg+xml"
+            "png" -> "image/png"
+            "jpg", "jpeg" -> "image/jpeg"
+            "gif" -> "image/gif"
+            "webp" -> "image/webp"
+            "ico" -> "image/x-icon"
+            "woff" -> "font/woff"
+            "woff2" -> "font/woff2"
+            "ttf" -> "font/ttf"
+            "otf" -> "font/otf"
+            "xml" -> "application/xml"
+            "txt" -> "text/plain"
+            else -> "application/octet-stream"
+        }
+    }
+
+    private fun applyHtmlDarkMode(enabled: Boolean) {
+        val js = if (enabled) {
+            """
+            (function(){
+              var id = '__tvdoc_dark_css';
+              if (!document.getElementById(id)) {
+                var s = document.createElement('style');
+                s.id = id;
+                s.textContent = 'html { filter: invert(0.92) hue-rotate(180deg) !important; background: #111 !important; } img, video, picture, svg { filter: invert(1) hue-rotate(180deg) !important; }';
+                (document.head || document.documentElement).appendChild(s);
+              }
+            })();
+            """.trimIndent()
+        } else {
+            "var el = document.getElementById('__tvdoc_dark_css'); if (el) el.remove();"
+        }
+        binding.docWebView.evaluateJavascript(js, null)
     }
 
     @SuppressLint("JavascriptInterface")
@@ -293,6 +397,12 @@ class ViewerActivity : AppCompatActivity() {
                     updatePageIndicator(pptxCurrentSlide + 1, pptxSlideCount)
                 }
             }
+            DocFormat.HTML, DocFormat.MARKDOWN -> {
+                binding.docWebView.evaluateJavascript(
+                    "window.scrollBy({top: -Math.round(window.innerHeight * 0.85), behavior: 'smooth'});",
+                    null
+                )
+            }
             else -> Unit
         }
     }
@@ -313,6 +423,12 @@ class ViewerActivity : AppCompatActivity() {
                     binding.docWebView.evaluateJavascript("window.goToSlide($pptxCurrentSlide);", null)
                     updatePageIndicator(pptxCurrentSlide + 1, pptxSlideCount)
                 }
+            }
+            DocFormat.HTML, DocFormat.MARKDOWN -> {
+                binding.docWebView.evaluateJavascript(
+                    "window.scrollBy({top: Math.round(window.innerHeight * 0.85), behavior: 'smooth'});",
+                    null
+                )
             }
             else -> Unit
         }
@@ -367,8 +483,15 @@ class ViewerActivity : AppCompatActivity() {
     }
 
     private fun toggleTheme() {
-        if (currentFormat == DocFormat.MARKDOWN || currentFormat == DocFormat.PPTX) {
-            binding.docWebView.evaluateJavascript("window.toggleTheme();", null)
+        when (currentFormat) {
+            DocFormat.MARKDOWN, DocFormat.PPTX -> {
+                binding.docWebView.evaluateJavascript("window.toggleTheme();", null)
+            }
+            DocFormat.HTML -> {
+                htmlDarkMode = !htmlDarkMode
+                applyHtmlDarkMode(htmlDarkMode)
+            }
+            else -> Unit
         }
     }
 
@@ -404,6 +527,10 @@ class ViewerActivity : AppCompatActivity() {
             if (event.keyCode == KeyEvent.KEYCODE_BACK) {
                 if (hudVisible) {
                     binding.hudOverlay.visibility = View.GONE
+                    return true
+                }
+                if (currentFormat == DocFormat.HTML && binding.docWebView.canGoBack()) {
+                    binding.docWebView.goBack()
                     return true
                 }
                 finish()

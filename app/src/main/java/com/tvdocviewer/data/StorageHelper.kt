@@ -222,7 +222,7 @@ object StorageHelper {
             lower.endsWith(".pdf") -> DocFormat.PDF
             lower.endsWith(".pptx") -> DocFormat.PPTX
             lower.endsWith(".md") || lower.endsWith(".markdown") -> DocFormat.MARKDOWN
-            lower.endsWith(".html") || lower.endsWith(".htm") -> DocFormat.HTML
+            lower.endsWith(".html") || lower.endsWith(".htm") || lower.endsWith(".xhtml") -> DocFormat.HTML
             else -> DocFormat.UNKNOWN
         }
     }
