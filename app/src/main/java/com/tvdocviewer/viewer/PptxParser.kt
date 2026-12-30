@@ -6,37 +6,75 @@ import org.json.JSONObject
 import org.xmlpull.v1.XmlPullParser
 import org.xmlpull.v1.XmlPullParserFactory
 import java.io.ByteArrayInputStream
+import java.io.File
 import java.io.InputStream
+import java.util.zip.ZipFile
 import java.util.zip.ZipInputStream
 
-data class PptxDeckResult(
-    val slideCount: Int,
-    val jsonBase64: String
-)
+data class PptxDeck(
+    val widthPx: Double,
+    val heightPx: Double,
+    val slidesJson: List<String>
+) {
+    val slideCount: Int get() = slidesJson.size
+}
 
 /**
- * Lightweight 100% offline OOXML (.pptx) parser using Android's built-in ZipInputStream
- * and XmlPullParser. Extracts slide order, dimensions, positioned text frames, tables,
- * and embedded images into a compact JSON payload for pptx_viewer.html.
+ * Lightweight 100% offline OOXML (.pptx) parser using Android's built-in ZipFile/ZipInputStream
+ * and XmlPullParser. Extracts slide order, dimensions, background color, positioned text frames,
+ * tables, and embedded images into per-slide JSON strings.
  */
 object PptxParser {
 
     // 1 point = 12700 EMUs; 1 CSS px (at 96 DPI) = 9525 EMUs
     private const val EMU_PER_PX = 9525.0
 
-    fun parse(inputStream: InputStream): PptxDeckResult {
+    fun parseFile(file: File): PptxDeck {
+        val entries = mutableMapOf<String, ByteArray>()
+        ZipFile(file).use { zf ->
+            val enumEntries = zf.entries()
+            while (enumEntries.hasMoreElements()) {
+                val entry = enumEntries.nextElement()
+                if (!entry.isDirectory && shouldKeepEntry(entry.name)) {
+                    val norm = normalizeZipKey(entry.name)
+                    zf.getInputStream(entry).use { stream ->
+                        entries[norm] = stream.readBytes()
+                    }
+                }
+            }
+        }
+        return parseEntries(entries)
+    }
+
+    fun parseStream(inputStream: InputStream): PptxDeck {
         val entries = mutableMapOf<String, ByteArray>()
         ZipInputStream(inputStream).use { zis ->
             var entry = zis.nextEntry
             while (entry != null) {
-                if (!entry.isDirectory) {
-                    entries[entry.name] = zis.readBytes()
+                if (!entry.isDirectory && shouldKeepEntry(entry.name)) {
+                    val norm = normalizeZipKey(entry.name)
+                    entries[norm] = zis.readBytes()
                 }
                 zis.closeEntry()
                 entry = zis.nextEntry
             }
         }
+        return parseEntries(entries)
+    }
 
+    private fun shouldKeepEntry(rawName: String): Boolean {
+        val lower = normalizeZipKey(rawName)
+        return lower == "ppt/presentation.xml" ||
+            lower == "ppt/_rels/presentation.xml.rels" ||
+            (lower.startsWith("ppt/slides/") && (lower.endsWith(".xml") || lower.endsWith(".rels"))) ||
+            lower.startsWith("ppt/media/")
+    }
+
+    private fun normalizeZipKey(rawName: String): String {
+        return rawName.replace('\\', '/').trimStart('/').lowercase()
+    }
+
+    private fun parseEntries(entries: Map<String, ByteArray>): PptxDeck {
         // Default 16:9 slide size (960x540 px)
         var slideWidthPx = 960.0
         var slideHeightPx = 540.0
@@ -57,7 +95,8 @@ object PptxParser {
                             }
                         }
                         "sldId" -> {
-                            val rId = findAttrByLocalName(parser, "id")
+                            // <p:sldId id="256" r:id="rId2"/> has BOTH id and r:id!
+                            val rId = findRelationshipAttr(parser, "id")
                             if (!rId.isNullOrBlank()) slideRelIds.add(rId)
                         }
                     }
@@ -67,32 +106,36 @@ object PptxParser {
         }
 
         val presRels = parseRelationships(entries["ppt/_rels/presentation.xml.rels"])
-        val slidePaths = if (slideRelIds.isNotEmpty()) {
-            slideRelIds.mapNotNull { rId ->
-                presRels[rId]?.let { target -> normalizePptPath("ppt/", target) }
-            }
+        val resolvedFromRels = slideRelIds.mapNotNull { rId ->
+            presRels[rId]?.let { target -> normalizePptPath("ppt/", target).lowercase() }
+        }.filter { entries.containsKey(it) }
+
+        val slidePaths = if (resolvedFromRels.isNotEmpty()) {
+            resolvedFromRels
         } else {
             entries.keys
                 .filter { it.startsWith("ppt/slides/slide") && it.endsWith(".xml") }
-                .sortedBy { it.removePrefix("ppt/slides/slide").removeSuffix(".xml").toIntOrNull() ?: 9999 }
+                .sortedBy {
+                    it.removePrefix("ppt/slides/slide")
+                        .removeSuffix(".xml")
+                        .toIntOrNull() ?: 9999
+                }
         }
 
-        val slidesJson = JSONArray()
+        val slidesList = mutableListOf<String>()
         for (slidePath in slidePaths) {
             val slideBytes = entries[slidePath] ?: continue
             val slideFileName = slidePath.substringAfterLast('/')
             val relsPath = "ppt/slides/_rels/$slideFileName.rels"
             val slideRels = parseRelationships(entries[relsPath])
-            slidesJson.put(parseSlide(slideBytes, slideRels, entries))
+            slidesList.add(parseSlide(slideBytes, slideRels, entries).toString())
         }
 
-        val root = JSONObject().apply {
-            put("width", slideWidthPx)
-            put("height", slideHeightPx)
-            put("slides", slidesJson)
-        }
-        val b64 = Base64.encodeToString(root.toString().toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
-        return PptxDeckResult(slideCount = slidesJson.length(), jsonBase64 = b64)
+        return PptxDeck(
+            widthPx = slideWidthPx,
+            heightPx = slideHeightPx,
+            slidesJson = slidesList
+        )
     }
 
     private fun parseSlide(
@@ -101,12 +144,14 @@ object PptxParser {
         entries: Map<String, ByteArray>
     ): JSONObject {
         val elements = JSONArray()
+        var bgColor: String? = null
         val parser = newXmlParser(slideBytes)
         var event = parser.eventType
 
         while (event != XmlPullParser.END_DOCUMENT) {
             if (event == XmlPullParser.START_TAG) {
                 when (parser.name) {
+                    "bg" -> bgColor = parseBackgroundColor(parser)
                     "sp" -> parseShape(parser)?.let { elements.put(it) }
                     "pic" -> parsePicture(parser, slideRels, entries)?.let { elements.put(it) }
                     "graphicFrame" -> parseTableFrame(parser)?.let { elements.put(it) }
@@ -115,7 +160,27 @@ object PptxParser {
             event = parser.next()
         }
 
-        return JSONObject().apply { put("elements", elements) }
+        return JSONObject().apply {
+            if (!bgColor.isNullOrBlank()) put("bg", bgColor)
+            put("elements", elements)
+        }
+    }
+
+    private fun parseBackgroundColor(parser: XmlPullParser): String? {
+        var color: String? = null
+        var depth = 1
+        while (depth > 0) {
+            when (parser.next()) {
+                XmlPullParser.START_TAG -> {
+                    depth++
+                    if (parser.name == "srgbClr" && color == null) {
+                        color = parser.getAttributeValue(null, "val")
+                    }
+                }
+                XmlPullParser.END_TAG -> depth--
+            }
+        }
+        return color
     }
 
     private fun parseShape(parser: XmlPullParser): JSONObject? {
@@ -168,7 +233,7 @@ object PptxParser {
                         }
                         "buChar", "buAutoNum" -> if (inParagraph) currentBullet = true
                         "buNone" -> if (inParagraph) currentBullet = false
-                        "r" -> if (inParagraph) {
+                        "r", "fld" -> if (inParagraph) {
                             inRun = true
                             runBold = false
                             runItalic = false
@@ -206,7 +271,7 @@ object PptxParser {
                 XmlPullParser.END_TAG -> {
                     when (parser.name) {
                         "rPr" -> inRPr = false
-                        "r" -> inRun = false
+                        "r", "fld" -> inRun = false
                         "p" -> {
                             if (currentRuns.length() > 0) {
                                 paragraphs.put(
@@ -254,7 +319,7 @@ object PptxParser {
                 XmlPullParser.START_TAG -> {
                     depth++
                     when (parser.name) {
-                        "blip" -> embedId = findAttrByLocalName(parser, "embed")
+                        "blip" -> embedId = findRelationshipAttr(parser, "embed")
                         "off" -> {
                             parser.getAttributeValue(null, "x")?.toDoubleOrNull()?.let { x = it / EMU_PER_PX }
                             parser.getAttributeValue(null, "y")?.toDoubleOrNull()?.let { y = it / EMU_PER_PX }
@@ -270,9 +335,9 @@ object PptxParser {
         }
 
         val target = embedId?.let { slideRels[it] } ?: return null
-        val mediaPath = normalizePptPath("ppt/slides/", target)
+        val mediaPath = normalizePptPath("ppt/slides/", target).lowercase()
         val mediaBytes = entries[mediaPath] ?: return null
-        val mime = when (mediaPath.substringAfterLast('.').lowercase()) {
+        val mime = when (mediaPath.substringAfterLast('.')) {
             "png" -> "image/png"
             "jpg", "jpeg" -> "image/jpeg"
             "gif" -> "image/gif"
@@ -366,7 +431,8 @@ object PptxParser {
     }
 
     private fun normalizePptPath(baseDir: String, target: String): String {
-        val combined = if (target.startsWith("/")) target.removePrefix("/") else baseDir + target
+        val cleaned = target.replace('\\', '/')
+        val combined = if (cleaned.startsWith("/")) cleaned.removePrefix("/") else baseDir + cleaned
         val parts = mutableListOf<String>()
         for (segment in combined.split("/")) {
             when (segment) {
@@ -378,13 +444,23 @@ object PptxParser {
         return parts.joinToString("/")
     }
 
-    private fun findAttrByLocalName(parser: XmlPullParser, localName: String): String? {
+    /**
+     * Prefers the namespaced OOXML relationship attribute (e.g. r:id or r:embed) over any
+     * non-namespaced attribute with the same local name (such as numeric slide id="256").
+     */
+    private fun findRelationshipAttr(parser: XmlPullParser, localName: String): String? {
+        var fallback: String? = null
         for (i in 0 until parser.attributeCount) {
             if (parser.getAttributeName(i) == localName) {
-                return parser.getAttributeValue(i)
+                val ns = parser.getAttributeNamespace(i).orEmpty()
+                val value = parser.getAttributeValue(i)
+                if (ns.contains("relationships") || ns.isNotEmpty()) {
+                    return value
+                }
+                fallback = value
             }
         }
-        return null
+        return fallback
     }
 
     private fun newXmlParser(bytes: ByteArray): XmlPullParser {

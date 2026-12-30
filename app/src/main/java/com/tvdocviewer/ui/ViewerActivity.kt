@@ -6,6 +6,7 @@ import android.os.Bundle
 import android.util.Base64
 import android.view.KeyEvent
 import android.view.View
+import android.webkit.JavascriptInterface
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -15,6 +16,7 @@ import com.tvdocviewer.data.RecentFilesStore
 import com.tvdocviewer.databinding.ActivityViewerBinding
 import com.tvdocviewer.model.DocFormat
 import com.tvdocviewer.viewer.PdfViewerController
+import com.tvdocviewer.viewer.PptxDeck
 import com.tvdocviewer.viewer.PptxParser
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -35,10 +37,11 @@ class ViewerActivity : AppCompatActivity() {
     private val scope = CoroutineScope(Dispatchers.Main + Job())
 
     private var currentFormat: DocFormat = DocFormat.UNKNOWN
+    private var pptxDeck: PptxDeck? = null
     private var pptxSlideCount: Int = 0
     private var pptxCurrentSlide: Int = 0
     private var pptxZoom: Float = 1.0f
-    private var htmlTextZoom: Int = 125
+    private var htmlTextZoom: Int = 100
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -85,8 +88,8 @@ class ViewerActivity : AppCompatActivity() {
             builtInZoomControls = false
             displayZoomControls = false
             useWideViewPort = true
-            loadWithOverviewMode = true
-            textZoom = htmlTextZoom
+            loadWithOverviewMode = false
+            textZoom = 100
         }
         binding.docWebView.setBackgroundColor(getColor(R.color.tv_bg))
         binding.docWebView.webViewClient = object : WebViewClient() {
@@ -150,6 +153,7 @@ class ViewerActivity : AppCompatActivity() {
         binding.docWebView.visibility = View.VISIBLE
         binding.btnHudPrev.visibility = View.GONE
         binding.btnHudNext.visibility = View.GONE
+        binding.docWebView.settings.textZoom = 100
 
         scope.launch {
             val b64 = withContext(Dispatchers.IO) {
@@ -184,6 +188,8 @@ class ViewerActivity : AppCompatActivity() {
         binding.btnHudPrev.visibility = View.GONE
         binding.btnHudNext.visibility = View.GONE
         binding.btnHudTheme.visibility = View.GONE
+        binding.docWebView.settings.loadWithOverviewMode = true
+        binding.docWebView.settings.textZoom = htmlTextZoom
 
         scope.launch {
             val html = withContext(Dispatchers.IO) {
@@ -206,24 +212,38 @@ class ViewerActivity : AppCompatActivity() {
         }
     }
 
+    @SuppressLint("JavascriptInterface")
     private fun loadPptx(uri: Uri) {
         binding.pdfImageView.visibility = View.GONE
         binding.docWebView.visibility = View.VISIBLE
+        binding.docWebView.settings.textZoom = 100
 
         scope.launch {
-            val result = withContext(Dispatchers.IO) {
+            var parseError: String? = null
+            val deck = withContext(Dispatchers.IO) {
                 runCatching {
-                    openUriStream(uri)?.use { PptxParser.parse(it) }
+                    if (uri.scheme == "file" && !uri.path.isNullOrBlank()) {
+                        PptxParser.parseFile(File(uri.path!!))
+                    } else {
+                        openUriStream(uri)?.use { PptxParser.parseStream(it) }
+                    }
+                }.onFailure { err ->
+                    parseError = err.message ?: err.javaClass.simpleName
                 }.getOrNull()
             }
             binding.progressBar.visibility = View.GONE
-            if (result == null || result.slideCount == 0) {
-                showError(getString(R.string.error_open_failed))
+            if (deck == null || deck.slideCount == 0) {
+                val detail = parseError ?: "No slides found in PPTX"
+                showError("${getString(R.string.error_open_failed)}\n($detail)")
                 return@launch
             }
-            pptxSlideCount = result.slideCount
+            pptxDeck = deck
+            pptxSlideCount = deck.slideCount
             pptxCurrentSlide = 0
             pptxZoom = 1.0f
+
+            binding.docWebView.removeJavascriptInterface("PptxBridge")
+            binding.docWebView.addJavascriptInterface(PptxJsBridge(deck), "PptxBridge")
 
             binding.docWebView.webViewClient = object : WebViewClient() {
                 override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
@@ -232,11 +252,27 @@ class ViewerActivity : AppCompatActivity() {
                 }
 
                 override fun onPageFinished(view: WebView?, url: String?) {
-                    binding.docWebView.evaluateJavascript("window.loadDeck('${result.jsonBase64}');", null)
+                    binding.docWebView.evaluateJavascript("window.initDeckFromBridge();", null)
                 }
             }
             binding.docWebView.loadUrl("file:///android_asset/pptx_viewer.html")
             updatePageIndicator(1, pptxSlideCount)
+        }
+    }
+
+    private class PptxJsBridge(private val deck: PptxDeck) {
+        @JavascriptInterface
+        fun getWidth(): Double = deck.widthPx
+
+        @JavascriptInterface
+        fun getHeight(): Double = deck.heightPx
+
+        @JavascriptInterface
+        fun getSlideCount(): Int = deck.slideCount
+
+        @JavascriptInterface
+        fun getSlideJson(index: Int): String {
+            return deck.slidesJson.getOrNull(index).orEmpty()
         }
     }
 
@@ -289,9 +325,9 @@ class ViewerActivity : AppCompatActivity() {
                 pptxZoom = (pptxZoom + 0.2f).coerceAtMost(2.5f)
                 binding.docWebView.evaluateJavascript("window.setZoom($pptxZoom);", null)
             }
-            DocFormat.MARKDOWN -> binding.docWebView.evaluateJavascript("window.adjustFontSize(4);", null)
+            DocFormat.MARKDOWN -> binding.docWebView.evaluateJavascript("window.adjustFontSize(2);", null)
             DocFormat.HTML -> {
-                htmlTextZoom = (htmlTextZoom + 20).coerceAtMost(300)
+                htmlTextZoom = (htmlTextZoom + 15).coerceAtMost(250)
                 binding.docWebView.settings.textZoom = htmlTextZoom
             }
             DocFormat.UNKNOWN -> Unit
@@ -305,9 +341,9 @@ class ViewerActivity : AppCompatActivity() {
                 pptxZoom = (pptxZoom - 0.2f).coerceAtLeast(0.6f)
                 binding.docWebView.evaluateJavascript("window.setZoom($pptxZoom);", null)
             }
-            DocFormat.MARKDOWN -> binding.docWebView.evaluateJavascript("window.adjustFontSize(-4);", null)
+            DocFormat.MARKDOWN -> binding.docWebView.evaluateJavascript("window.adjustFontSize(-2);", null)
             DocFormat.HTML -> {
-                htmlTextZoom = (htmlTextZoom - 20).coerceAtLeast(60)
+                htmlTextZoom = (htmlTextZoom - 15).coerceAtLeast(60)
                 binding.docWebView.settings.textZoom = htmlTextZoom
             }
             DocFormat.UNKNOWN -> Unit
@@ -323,7 +359,7 @@ class ViewerActivity : AppCompatActivity() {
             }
             DocFormat.MARKDOWN -> binding.docWebView.evaluateJavascript("window.resetFontSize();", null)
             DocFormat.HTML -> {
-                htmlTextZoom = 125
+                htmlTextZoom = 100
                 binding.docWebView.settings.textZoom = htmlTextZoom
             }
             DocFormat.UNKNOWN -> Unit
