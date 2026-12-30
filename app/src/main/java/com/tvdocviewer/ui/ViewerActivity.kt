@@ -22,6 +22,9 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
+import java.io.FileInputStream
+import java.io.InputStream
 
 class ViewerActivity : AppCompatActivity() {
 
@@ -48,7 +51,12 @@ class ViewerActivity : AppCompatActivity() {
         setupWebView()
         setupHudButtons()
 
-        val uri = intent?.data
+        val filePath = intent?.getStringExtra(EXTRA_FILE_PATH)
+        val uri = if (!filePath.isNullOrBlank()) {
+            Uri.fromFile(File(filePath))
+        } else {
+            intent?.data
+        }
         if (uri == null) {
             showError(getString(R.string.error_open_failed))
             return
@@ -129,6 +137,14 @@ class ViewerActivity : AppCompatActivity() {
         }
     }
 
+    private fun openUriStream(uri: Uri): InputStream? {
+        return if (uri.scheme == "file" && !uri.path.isNullOrBlank()) {
+            FileInputStream(File(uri.path!!))
+        } else {
+            contentResolver.openInputStream(uri)
+        }
+    }
+
     private fun loadMarkdown(uri: Uri) {
         binding.pdfImageView.visibility = View.GONE
         binding.docWebView.visibility = View.VISIBLE
@@ -138,7 +154,7 @@ class ViewerActivity : AppCompatActivity() {
         scope.launch {
             val b64 = withContext(Dispatchers.IO) {
                 runCatching {
-                    contentResolver.openInputStream(uri)?.use { stream ->
+                    openUriStream(uri)?.use { stream ->
                         Base64.encodeToString(stream.readBytes(), Base64.NO_WRAP)
                     }
                 }.getOrNull()
@@ -149,6 +165,11 @@ class ViewerActivity : AppCompatActivity() {
                 return@launch
             }
             binding.docWebView.webViewClient = object : WebViewClient() {
+                override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                    val scheme = request?.url?.scheme?.lowercase()
+                    return scheme == "http" || scheme == "https"
+                }
+
                 override fun onPageFinished(view: WebView?, url: String?) {
                     binding.docWebView.evaluateJavascript("window.renderMarkdown('$b64');", null)
                 }
@@ -167,7 +188,7 @@ class ViewerActivity : AppCompatActivity() {
         scope.launch {
             val html = withContext(Dispatchers.IO) {
                 runCatching {
-                    contentResolver.openInputStream(uri)?.use { it.bufferedReader().readText() }
+                    openUriStream(uri)?.use { it.bufferedReader().readText() }
                 }.getOrNull()
             }
             binding.progressBar.visibility = View.GONE
@@ -192,7 +213,7 @@ class ViewerActivity : AppCompatActivity() {
         scope.launch {
             val result = withContext(Dispatchers.IO) {
                 runCatching {
-                    contentResolver.openInputStream(uri)?.use { PptxParser.parse(it) }
+                    openUriStream(uri)?.use { PptxParser.parse(it) }
                 }.getOrNull()
             }
             binding.progressBar.visibility = View.GONE
@@ -205,6 +226,11 @@ class ViewerActivity : AppCompatActivity() {
             pptxZoom = 1.0f
 
             binding.docWebView.webViewClient = object : WebViewClient() {
+                override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                    val scheme = request?.url?.scheme?.lowercase()
+                    return scheme == "http" || scheme == "https"
+                }
+
                 override fun onPageFinished(view: WebView?, url: String?) {
                     binding.docWebView.evaluateJavascript("window.loadDeck('${result.jsonBase64}');", null)
                 }
@@ -404,5 +430,9 @@ class ViewerActivity : AppCompatActivity() {
         scope.cancel()
         pdfController.close()
         binding.docWebView.destroy()
+    }
+
+    companion object {
+        const val EXTRA_FILE_PATH = "extra_file_path"
     }
 }

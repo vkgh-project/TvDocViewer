@@ -10,6 +10,7 @@ import android.os.ParcelFileDescriptor
 import android.widget.ImageView
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.io.File
 import kotlin.math.min
 
 class PdfViewerController(
@@ -34,7 +35,11 @@ class PdfViewerController(
 
     suspend fun open(uri: Uri): Boolean = withContext(Dispatchers.IO) {
         close()
-        val pfd = context.contentResolver.openFileDescriptor(uri, "r") ?: return@withContext false
+        val pfd = if (uri.scheme == "file" && !uri.path.isNullOrBlank()) {
+            ParcelFileDescriptor.open(File(uri.path!!), ParcelFileDescriptor.MODE_READ_ONLY)
+        } else {
+            context.contentResolver.openFileDescriptor(uri, "r")
+        } ?: return@withContext false
         fileDescriptor = pfd
         renderer = PdfRenderer(pfd)
         pageCount = renderer?.pageCount ?: 0
