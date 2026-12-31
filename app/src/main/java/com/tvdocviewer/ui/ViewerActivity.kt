@@ -17,14 +17,14 @@ import com.tvdocviewer.data.RecentFilesStore
 import com.tvdocviewer.databinding.ActivityViewerBinding
 import com.tvdocviewer.model.DocFormat
 import com.tvdocviewer.viewer.PdfViewerController
-import com.tvdocviewer.viewer.PptxDeck
-import com.tvdocviewer.viewer.PptxParser
+import com.tvdocviewer.viewer.PptxSession
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.InputStream
@@ -38,7 +38,7 @@ class ViewerActivity : AppCompatActivity() {
     private val scope = CoroutineScope(Dispatchers.Main + Job())
 
     private var currentFormat: DocFormat = DocFormat.UNKNOWN
-    private var pptxDeck: PptxDeck? = null
+    private var pptxSession: PptxSession? = null
     private var pptxSlideCount: Int = 0
     private var pptxCurrentSlide: Int = 0
     private var pptxZoom: Float = 1.0f
@@ -324,30 +324,37 @@ class ViewerActivity : AppCompatActivity() {
 
         scope.launch {
             var parseError: String? = null
-            val deck = withContext(Dispatchers.IO) {
+            val session = withContext(Dispatchers.IO) {
                 runCatching {
-                    if (uri.scheme == "file" && !uri.path.isNullOrBlank()) {
-                        PptxParser.parseFile(File(uri.path!!))
+                    val opened = if (uri.scheme == "file" && !uri.path.isNullOrBlank()) {
+                        PptxSession.openFile(File(uri.path!!))
                     } else {
-                        openUriStream(uri)?.use { PptxParser.parseStream(it) }
+                        openUriStream(uri)?.use { PptxSession.openStream(it, cacheDir) }
                     }
+                    // Pre-parse ONLY Slide 1 so it renders immediately
+                    if (opened != null && opened.slideCount > 0) {
+                        opened.getSlideJson(0)
+                    }
+                    opened
                 }.onFailure { err ->
                     parseError = err.message ?: err.javaClass.simpleName
                 }.getOrNull()
             }
             binding.progressBar.visibility = View.GONE
-            if (deck == null || deck.slideCount == 0) {
+            if (session == null || session.slideCount == 0) {
+                session?.close()
                 val detail = parseError ?: "No slides found in PPTX"
                 showError("${getString(R.string.error_open_failed)}\n($detail)")
                 return@launch
             }
-            pptxDeck = deck
-            pptxSlideCount = deck.slideCount
+            pptxSession?.close()
+            pptxSession = session
+            pptxSlideCount = session.slideCount
             pptxCurrentSlide = 0
             pptxZoom = 1.0f
 
             binding.docWebView.removeJavascriptInterface("PptxBridge")
-            binding.docWebView.addJavascriptInterface(PptxJsBridge(deck), "PptxBridge")
+            binding.docWebView.addJavascriptInterface(PptxJsBridge(session), "PptxBridge")
 
             binding.docWebView.webViewClient = object : WebViewClient() {
                 override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
@@ -355,29 +362,72 @@ class ViewerActivity : AppCompatActivity() {
                     return scheme == "http" || scheme == "https"
                 }
 
+                override fun shouldInterceptRequest(
+                    view: WebView?,
+                    request: WebResourceRequest?
+                ): WebResourceResponse? {
+                    val url = request?.url ?: return null
+                    if (url.host == PptxSession.PPTX_MEDIA_HOST) {
+                        val relPath = Uri.decode(url.path ?: "").trimStart('/')
+                        if (relPath == "__viewer.html") {
+                            return runCatching {
+                                WebResourceResponse("text/html", "UTF-8", assets.open("pptx_viewer.html"))
+                            }.getOrNull()
+                        }
+                        val media = session.readMedia(relPath)
+                        if (media != null) {
+                            val headers = mapOf(
+                                "Access-Control-Allow-Origin" to "*",
+                                "Cache-Control" to "public, max-age=3600"
+                            )
+                            return WebResourceResponse(
+                                media.first,
+                                null,
+                                200,
+                                "OK",
+                                headers,
+                                ByteArrayInputStream(media.second)
+                            )
+                        }
+                        return WebResourceResponse("text/plain", "UTF-8", 404, "Not Found", emptyMap(), "".byteInputStream())
+                    }
+                    val scheme = url.scheme?.lowercase()
+                    if (scheme == "http" || scheme == "https") {
+                        return WebResourceResponse("text/plain", "UTF-8", "".byteInputStream())
+                    }
+                    return super.shouldInterceptRequest(view, request)
+                }
+
                 override fun onPageFinished(view: WebView?, url: String?) {
                     binding.docWebView.evaluateJavascript("window.initDeckFromBridge();", null)
+                    prefetchPptxNeighbor(1)
                 }
             }
-            binding.docWebView.loadUrl("file:///android_asset/pptx_viewer.html")
+            binding.docWebView.loadUrl("https://${PptxSession.PPTX_MEDIA_HOST}/__viewer.html")
             updatePageIndicator(1, pptxSlideCount)
         }
     }
 
-    private class PptxJsBridge(private val deck: PptxDeck) {
-        @JavascriptInterface
-        fun getWidth(): Double = deck.widthPx
-
-        @JavascriptInterface
-        fun getHeight(): Double = deck.heightPx
-
-        @JavascriptInterface
-        fun getSlideCount(): Int = deck.slideCount
-
-        @JavascriptInterface
-        fun getSlideJson(index: Int): String {
-            return deck.slidesJson.getOrNull(index).orEmpty()
+    private fun prefetchPptxNeighbor(index: Int) {
+        val session = pptxSession ?: return
+        if (index !in 0 until session.slideCount) return
+        scope.launch(Dispatchers.IO) {
+            runCatching { session.getSlideJson(index) }
         }
+    }
+
+    private class PptxJsBridge(private val session: PptxSession) {
+        @JavascriptInterface
+        fun getWidth(): Double = session.widthPx
+
+        @JavascriptInterface
+        fun getHeight(): Double = session.heightPx
+
+        @JavascriptInterface
+        fun getSlideCount(): Int = session.slideCount
+
+        @JavascriptInterface
+        fun getSlideJson(index: Int): String = session.getSlideJson(index)
     }
 
     private fun navigatePrevious() {
@@ -395,6 +445,7 @@ class ViewerActivity : AppCompatActivity() {
                     pptxCurrentSlide--
                     binding.docWebView.evaluateJavascript("window.goToSlide($pptxCurrentSlide);", null)
                     updatePageIndicator(pptxCurrentSlide + 1, pptxSlideCount)
+                    prefetchPptxNeighbor(pptxCurrentSlide - 1)
                 }
             }
             DocFormat.HTML, DocFormat.MARKDOWN -> {
@@ -422,6 +473,7 @@ class ViewerActivity : AppCompatActivity() {
                     pptxCurrentSlide++
                     binding.docWebView.evaluateJavascript("window.goToSlide($pptxCurrentSlide);", null)
                     updatePageIndicator(pptxCurrentSlide + 1, pptxSlideCount)
+                    prefetchPptxNeighbor(pptxCurrentSlide + 1)
                 }
             }
             DocFormat.HTML, DocFormat.MARKDOWN -> {
@@ -592,6 +644,8 @@ class ViewerActivity : AppCompatActivity() {
         super.onDestroy()
         scope.cancel()
         pdfController.close()
+        pptxSession?.close()
+        pptxSession = null
         binding.docWebView.destroy()
     }
 

@@ -3,6 +3,8 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
+val ciRunNumber = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull()
+
 android {
     namespace = "com.tvdocviewer"
     compileSdk = 34
@@ -11,11 +13,27 @@ android {
         applicationId = "com.tvdocviewer"
         minSdk = 28
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = (ciRunNumber ?: 1) + 10
+        versionName = if (ciRunNumber != null) "1.0.$ciRunNumber" else "1.0.dev"
+    }
+
+    signingConfigs {
+        getByName("debug") {
+            val fixedKeystore = file("debug-signing.p12")
+            if (fixedKeystore.exists()) {
+                storeFile = fixedKeystore
+                storeType = "PKCS12"
+                storePassword = "android"
+                keyAlias = "tvdocdebug"
+                keyPassword = "android"
+            }
+        }
     }
 
     buildTypes {
+        getByName("debug") {
+            signingConfig = signingConfigs.getByName("debug")
+        }
         release {
             isMinifyEnabled = true
             isShrinkResources = true

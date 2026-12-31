@@ -48,6 +48,7 @@ class MainActivity : AppCompatActivity() {
         setContentView(binding.root)
 
         recentStore = RecentFilesStore(this)
+        binding.tvAppVersion.text = readAppVersionLabel()
 
         recentAdapter = RecentFilesAdapter { recent ->
             openUriInViewer(Uri.parse(recent.uriString))
@@ -240,6 +241,21 @@ class MainActivity : AppCompatActivity() {
             putExtra(ViewerActivity.EXTRA_FILE_PATH, filePath)
         }
         startActivity(intent)
+    }
+
+    private fun readAppVersionLabel(): String {
+        return runCatching {
+            val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                packageManager.getPackageInfo(
+                    packageName,
+                    android.content.pm.PackageManager.PackageInfoFlags.of(0)
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                packageManager.getPackageInfo(packageName, 0)
+            }
+            "v${info.versionName}"
+        }.getOrDefault("")
     }
 
     private fun openUriInViewer(uri: Uri) {

@@ -101,22 +101,38 @@
     function overflows() {
       const vOver = div.clientHeight > 4 && div.scrollHeight > div.clientHeight + 2;
       const hOver = div.clientWidth > 4 && div.scrollWidth > div.clientWidth + 2;
-      return noWrap ? (vOver || hOver) : (vOver || hOver);
+      return vOver || hOver;
     }
 
     if (!overflows()) return;
 
-    let factor = 0.96;
-    while (factor >= 0.42 && overflows()) {
-      for (let i = 0; i < spans.length; i++) {
-        const basePx = parseFloat(spans[i].getAttribute("data-base-px"));
-        spans[i].style.fontSize = Math.max(7, basePx * factor) + "px";
-      }
-      if (factor < 0.8) {
-        div.style.lineHeight = "1.08";
-      }
-      factor -= 0.04;
+    const baseSizes = new Float32Array(spans.length);
+    for (let i = 0; i < spans.length; i++) {
+      baseSizes[i] = parseFloat(spans[i].getAttribute("data-base-px"));
     }
+
+    function applyFactor(f) {
+      for (let i = 0; i < spans.length; i++) {
+        spans[i].style.fontSize = Math.max(7, baseSizes[i] * f) + "px";
+      }
+      div.style.lineHeight = f < 0.8 ? "1.08" : "1.16";
+    }
+
+    // Binary search in 5 steps instead of 14 linear DOM reflows
+    let lo = 0.42;
+    let hi = 0.96;
+    let best = lo;
+    for (let iter = 0; iter < 5; iter++) {
+      const mid = (lo + hi) * 0.5;
+      applyFactor(mid);
+      if (overflows()) {
+        hi = mid;
+      } else {
+        best = mid;
+        lo = mid;
+      }
+    }
+    applyFactor(best);
   }
 
   function autoFitTable(tbl, maxH) {
