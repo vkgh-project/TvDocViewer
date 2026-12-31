@@ -14,12 +14,11 @@
         android:scaleType="matrix"
         android:visibility="gone" />
 
-    <!-- WebView Surface (Markdown, HTML, PPTX) -->
-    <WebView
-        android:id="@+id/docWebView"
+    <!-- Lazy WebView container: Chromium is ONLY instantiated for Markdown/HTML/PPTX, never for PDF -->
+    <FrameLayout
+        android:id="@+id/webViewContainer"
         android:layout_width="match_parent"
         android:layout_height="match_parent"
-        android:focusable="true"
         android:visibility="gone" />
 
     <!-- Subtle page / slide indicator -->

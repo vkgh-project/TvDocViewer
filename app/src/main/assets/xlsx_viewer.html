@@ -1,0 +1,239 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<style>
+  :root {
+    --bg: #0f172a;
+    --surface: #1e293b;
+    --row-alt: #141f33;
+    --header-bg: #1e293b;
+    --fg: #f1f5f9;
+    --muted: #94a3b8;
+    --border: #334155;
+    --accent: #38bdf8;
+    --font-size: 14px;
+  }
+  body.light {
+    --bg: #f8fafc;
+    --surface: #ffffff;
+    --row-alt: #f1f5f9;
+    --header-bg: #e2e8f0;
+    --fg: #0f172a;
+    --muted: #475569;
+    --border: #cbd5e1;
+    --accent: #0284c7;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    background: var(--bg);
+    color: var(--fg);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    font-size: var(--font-size);
+    -webkit-text-size-adjust: none;
+  }
+  #tabs {
+    position: sticky;
+    top: 0;
+    left: 0;
+    z-index: 20;
+    display: flex;
+    gap: 8px;
+    padding: 10px 20px;
+    background: var(--surface);
+    border-bottom: 1px solid var(--border);
+    overflow-x: auto;
+    white-space: nowrap;
+  }
+  .tab {
+    padding: 5px 14px;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--muted);
+    font-weight: 600;
+    font-size: 13px;
+    border: 1px solid var(--border);
+  }
+  .tab.active {
+    background: var(--accent);
+    color: #0f172a;
+    border-color: var(--accent);
+  }
+  #notice {
+    display: none;
+    padding: 8px 20px;
+    background: #7c2d12;
+    color: #f8fafc;
+    font-size: 13px;
+  }
+  #gridWrap {
+    padding: 12px 16px 64px;
+  }
+  table {
+    border-collapse: collapse;
+    min-width: 100%;
+    background: var(--surface);
+  }
+  th, td {
+    border: 1px solid var(--border);
+    padding: 6px 10px;
+    text-align: left;
+    vertical-align: top;
+    max-width: 360px;
+    word-wrap: break-word;
+    white-space: pre-wrap;
+  }
+  thead th {
+    position: sticky;
+    top: 48px;
+    z-index: 10;
+    background: var(--header-bg);
+    color: var(--muted);
+    font-weight: 700;
+    text-align: center;
+    font-size: 0.86em;
+  }
+  tbody th {
+    background: var(--header-bg);
+    color: var(--muted);
+    font-weight: 600;
+    text-align: right;
+    min-width: 42px;
+    font-size: 0.86em;
+  }
+  tbody tr:nth-child(even) td {
+    background: var(--row-alt);
+  }
+  tbody tr:first-child td {
+    font-weight: 600;
+  }
+  .empty {
+    padding: 40px 24px;
+    color: var(--muted);
+    font-size: 16px;
+  }
+</style>
+</head>
+<body>
+<div id="tabs"></div>
+<div id="notice">Showing first 500 rows × 50 columns for fast TV performance.</div>
+<div id="gridWrap"></div>
+<script>
+(function() {
+  let fontSize = 14;
+  let sheetNames = [];
+  let currentSheet = 0;
+
+  function colLabel(idx) {
+    let label = "";
+    let n = idx + 1;
+    while (n > 0) {
+      const rem = (n - 1) % 26;
+      label = String.fromCharCode(65 + rem) + label;
+      n = Math.floor((n - 1) / 26);
+    }
+    return label;
+  }
+
+  function escapeHtml(s) {
+    return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  }
+
+  function renderTabs() {
+    const el = document.getElementById("tabs");
+    el.innerHTML = sheetNames.map((name, i) =>
+      '<span class="tab' + (i === currentSheet ? ' active' : '') + '">' + escapeHtml(name) + '</span>'
+    ).join("");
+  }
+
+  function renderSheetData(data) {
+    renderTabs();
+    document.getElementById("notice").style.display = data.truncated ? "block" : "none";
+    const wrap = document.getElementById("gridWrap");
+
+    const rows = data.rows || [];
+    const colCount = data.colCount || 0;
+    if (rows.length === 0 || colCount === 0) {
+      wrap.innerHTML = '<div class="empty">Empty sheet</div>';
+      window.scrollTo(0, 0);
+      return;
+    }
+
+    // Build merge lookup maps
+    const skip = new Set();
+    const spans = new Map();
+    (data.merges || []).forEach(m => {
+      spans.set(m.r1 + ":" + m.c1, { rs: m.r2 - m.r1 + 1, cs: m.c2 - m.c1 + 1 });
+      for (let r = m.r1; r <= m.r2; r++) {
+        for (let c = m.c1; c <= m.c2; c++) {
+          if (r !== m.r1 || c !== m.c1) skip.add(r + ":" + c);
+        }
+      }
+    });
+
+    const parts = ["<table><thead><tr><th>#</th>"];
+    for (let c = 0; c < colCount; c++) {
+      parts.push("<th>" + colLabel(c) + "</th>");
+    }
+    parts.push("</tr></thead><tbody>");
+
+    for (let r = 0; r < rows.length; r++) {
+      const row = rows[r];
+      parts.push("<tr><th>" + (r + 1) + "</th>");
+      for (let c = 0; c < colCount; c++) {
+        const key = r + ":" + c;
+        if (skip.has(key)) continue;
+        const sp = spans.get(key);
+        let attrs = "";
+        if (sp) {
+          if (sp.cs > 1) attrs += ' colspan="' + sp.cs + '"';
+          if (sp.rs > 1) attrs += ' rowspan="' + sp.rs + '"';
+        }
+        parts.push("<td" + attrs + ">" + escapeHtml(row[c] || "") + "</td>");
+      }
+      parts.push("</tr>");
+    }
+    parts.push("</tbody></table>");
+    wrap.innerHTML = parts.join("");
+    window.scrollTo(0, 0);
+  }
+
+  window.initWorkbookFromBridge = function() {
+    if (!window.XlsxBridge) return;
+    sheetNames = JSON.parse(window.XlsxBridge.getSheetNamesJson() || "[]");
+    window.goToSheet(0);
+  };
+
+  window.goToSheet = function(idx) {
+    if (!window.XlsxBridge || sheetNames.length === 0) return;
+    currentSheet = Math.max(0, Math.min(sheetNames.length - 1, idx));
+    const json = window.XlsxBridge.getSheetJson(currentSheet);
+    if (!json) return;
+    renderSheetData(JSON.parse(json));
+  };
+
+  window.scrollHorizontalOrReturn = function(dx) {
+    const canScrollH = document.documentElement.scrollWidth > window.innerWidth + 8;
+    if (!canScrollH) return false;
+    window.scrollBy({ left: dx, behavior: "smooth" });
+    return true;
+  };
+
+  window.toggleTheme = function() {
+    document.body.classList.toggle("light");
+  };
+
+  window.adjustFontSize = function(delta) {
+    fontSize = Math.max(10, Math.min(26, fontSize + delta));
+    document.documentElement.style.setProperty("--font-size", fontSize + "px");
+  };
+
+  window.resetFontSize = function() {
+    fontSize = 14;
+    document.documentElement.style.setProperty("--font-size", fontSize + "px");
+  };
+})();
+</script>
+</body>
+</html>

@@ -8,6 +8,8 @@ import com.tvdocviewer.R
 enum class DocFormat(val label: String, val badgeColorRes: Int) {
     PDF("PDF", R.color.tv_badge_pdf),
     PPTX("PPTX", R.color.tv_badge_pptx),
+    DOCX("DOCX", R.color.tv_badge_docx),
+    XLSX("XLSX", R.color.tv_badge_xlsx),
     MARKDOWN("MD", R.color.tv_badge_md),
     HTML("HTML", R.color.tv_badge_html),
     UNKNOWN("FILE", R.color.tv_surface);
@@ -18,6 +20,8 @@ enum class DocFormat(val label: String, val badgeColorRes: Int) {
             when {
                 name.endsWith(".pdf") -> return PDF
                 name.endsWith(".pptx") -> return PPTX
+                name.endsWith(".docx") -> return DOCX
+                name.endsWith(".xlsx") -> return XLSX
                 name.endsWith(".md") || name.endsWith(".markdown") -> return MARKDOWN
                 name.endsWith(".html") || name.endsWith(".htm") || name.endsWith(".xhtml") -> return HTML
             }
@@ -26,6 +30,8 @@ enum class DocFormat(val label: String, val badgeColorRes: Int) {
             return when {
                 mime == "application/pdf" -> PDF
                 mime.contains("presentationml") || mime.contains("powerpoint") -> PPTX
+                mime.contains("wordprocessingml") || mime.contains("msword") -> DOCX
+                mime.contains("spreadsheetml") || mime.contains("excel") -> XLSX
                 mime.contains("markdown") -> MARKDOWN
                 mime == "text/html" -> HTML
                 mime == "text/plain" -> MARKDOWN

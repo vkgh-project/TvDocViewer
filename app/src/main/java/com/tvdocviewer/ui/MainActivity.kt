@@ -34,6 +34,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var usbFilesAdapter: FileBrowserAdapter
 
     private val scope = CoroutineScope(Dispatchers.Main + Job())
+    private var refreshJob: Job? = null
     private var detectedDrives: List<StorageDrive> = emptyList()
 
     private val legacyPermissionLauncher = registerForActivityResult(
@@ -53,6 +54,7 @@ class MainActivity : AppCompatActivity() {
         recentAdapter = RecentFilesAdapter { recent ->
             openUriInViewer(Uri.parse(recent.uriString))
         }
+        binding.rvRecentFiles.setHasFixedSize(true)
         binding.rvRecentFiles.layoutManager = LinearLayoutManager(this)
         binding.rvRecentFiles.adapter = recentAdapter
 
@@ -69,10 +71,10 @@ class MainActivity : AppCompatActivity() {
                 openLocalFileInViewer(entry.file.absolutePath)
             }
         }
+        binding.rvUsbFiles.setHasFixedSize(true)
         binding.rvUsbFiles.layoutManager = LinearLayoutManager(this)
         binding.rvUsbFiles.adapter = usbFilesAdapter
 
-        // Built-in TV file browser works reliably even when Android TV strips DocumentsUI
         binding.btnOpenFile.setOnClickListener {
             if (!ensureStorageAccess()) return@setOnClickListener
             val targetDrive = detectedDrives.firstOrNull()
@@ -92,8 +94,10 @@ class MainActivity : AppCompatActivity() {
         }
 
         binding.btnClearRecent.setOnClickListener {
-            recentStore.clear()
-            showRecentFiles()
+            scope.launch(Dispatchers.IO) {
+                recentStore.clear()
+                withContext(Dispatchers.Main) { showRecentFiles() }
+            }
         }
 
         binding.btnOpenFile.requestFocus()
@@ -135,22 +139,29 @@ class MainActivity : AppCompatActivity() {
         val hasPerm = StorageHelper.hasStoragePermission(this)
         binding.permissionBanner.visibility = if (hasPerm) View.GONE else View.VISIBLE
 
-        detectedDrives = StorageHelper.detectDrives(this)
-        renderDriveButtons(detectedDrives)
+        refreshJob?.cancel()
+        refreshJob = scope.launch {
+            val drives = withContext(Dispatchers.IO) {
+                StorageHelper.detectDrives(this@MainActivity)
+            }
+            detectedDrives = drives
+            renderDriveButtons(drives)
 
-        val primaryUsb = detectedDrives.firstOrNull { it.isUsb }
-        if (primaryUsb != null && hasPerm) {
-            loadUsbDriveFiles(primaryUsb)
-        } else {
-            showRecentFiles()
+            val primaryUsb = drives.firstOrNull { it.isUsb }
+            if (primaryUsb != null && hasPerm) {
+                loadUsbDriveFiles(primaryUsb)
+            } else {
+                showRecentFiles()
+            }
         }
     }
 
     private fun renderDriveButtons(drives: List<StorageDrive>) {
         binding.drivesContainer.removeAllViews()
-        val marginPx = (12 * resources.displayMetrics.density).toInt()
-        val padH = (18 * resources.displayMetrics.density).toInt()
-        val heightPx = (44 * resources.displayMetrics.density).toInt()
+        val density = resources.displayMetrics.density
+        val marginPx = (12 * density).toInt()
+        val padH = (18 * density).toInt()
+        val heightPx = (44 * density).toInt()
 
         drives.forEach { drive ->
             val btn = Button(this).apply {
@@ -174,7 +185,6 @@ class MainActivity : AppCompatActivity() {
             binding.drivesContainer.addView(btn)
         }
 
-        // Add a "Recent Files" toggle button at the end of the bar
         val recentBtn = Button(this).apply {
             text = getString(R.string.recent_files_header)
             isAllCaps = false
@@ -192,27 +202,24 @@ class MainActivity : AppCompatActivity() {
         binding.drivesContainer.addView(recentBtn)
     }
 
-    private fun loadUsbDriveFiles(drive: StorageDrive) {
+    private suspend fun loadUsbDriveFiles(drive: StorageDrive) {
         binding.tvListHeader.text = "${drive.label} — ${drive.rootDir.absolutePath}"
         binding.rvRecentFiles.visibility = View.GONE
         binding.btnClearRecent.visibility = View.GONE
 
-        scope.launch {
-            val files = withContext(Dispatchers.IO) {
-                val directEntries = StorageHelper.listDirectory(drive.rootDir)
-                val deepFiles = StorageHelper.collectSupportedFiles(drive.rootDir)
-                if (deepFiles.isNotEmpty()) deepFiles else directEntries
-            }
+        val files = withContext(Dispatchers.IO) {
+            val deepFiles = StorageHelper.collectSupportedFiles(drive.rootDir)
+            if (deepFiles.isNotEmpty()) deepFiles else StorageHelper.listDirectory(drive.rootDir)
+        }
 
-            usbFilesAdapter.submitList(files)
-            if (files.isEmpty()) {
-                binding.tvEmptyState.text = getString(R.string.no_usb_files)
-                binding.tvEmptyState.visibility = View.VISIBLE
-                binding.rvUsbFiles.visibility = View.GONE
-            } else {
-                binding.tvEmptyState.visibility = View.GONE
-                binding.rvUsbFiles.visibility = View.VISIBLE
-            }
+        usbFilesAdapter.submitList(files)
+        if (files.isEmpty()) {
+            binding.tvEmptyState.text = getString(R.string.no_usb_files)
+            binding.tvEmptyState.visibility = View.VISIBLE
+            binding.rvUsbFiles.visibility = View.GONE
+        } else {
+            binding.tvEmptyState.visibility = View.GONE
+            binding.rvUsbFiles.visibility = View.VISIBLE
         }
     }
 
@@ -220,12 +227,14 @@ class MainActivity : AppCompatActivity() {
         binding.tvListHeader.text = getString(R.string.recent_files_header)
         binding.rvUsbFiles.visibility = View.GONE
 
-        val items = recentStore.getAll()
-        recentAdapter.submitList(items)
-        binding.tvEmptyState.text = getString(R.string.no_recent_files)
-        binding.tvEmptyState.visibility = if (items.isEmpty()) View.VISIBLE else View.GONE
-        binding.rvRecentFiles.visibility = if (items.isEmpty()) View.GONE else View.VISIBLE
-        binding.btnClearRecent.visibility = if (items.isEmpty()) View.GONE else View.VISIBLE
+        scope.launch {
+            val items = withContext(Dispatchers.IO) { recentStore.getAll() }
+            recentAdapter.submitList(items)
+            binding.tvEmptyState.text = getString(R.string.no_recent_files)
+            binding.tvEmptyState.visibility = if (items.isEmpty()) View.VISIBLE else View.GONE
+            binding.rvRecentFiles.visibility = if (items.isEmpty()) View.GONE else View.VISIBLE
+            binding.btnClearRecent.visibility = if (items.isEmpty()) View.GONE else View.VISIBLE
+        }
     }
 
     private fun openDriveBrowser(drive: StorageDrive) {

@@ -3,9 +3,9 @@ package com.tvdocviewer.ui
 import android.annotation.SuppressLint
 import android.net.Uri
 import android.os.Bundle
-import android.util.Base64
 import android.view.KeyEvent
 import android.view.View
+import android.view.ViewGroup
 import android.webkit.JavascriptInterface
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -16,8 +16,10 @@ import com.tvdocviewer.R
 import com.tvdocviewer.data.RecentFilesStore
 import com.tvdocviewer.databinding.ActivityViewerBinding
 import com.tvdocviewer.model.DocFormat
+import com.tvdocviewer.viewer.DocxSession
 import com.tvdocviewer.viewer.PdfViewerController
 import com.tvdocviewer.viewer.PptxSession
+import com.tvdocviewer.viewer.XlsxSession
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -36,12 +38,18 @@ class ViewerActivity : AppCompatActivity() {
     private lateinit var pdfController: PdfViewerController
 
     private val scope = CoroutineScope(Dispatchers.Main + Job())
+    private var pdfPrefetchJob: Job? = null
 
+    private var webView: WebView? = null
     private var currentFormat: DocFormat = DocFormat.UNKNOWN
     private var pptxSession: PptxSession? = null
+    private var docxSession: DocxSession? = null
+    private var xlsxSession: XlsxSession? = null
     private var pptxSlideCount: Int = 0
     private var pptxCurrentSlide: Int = 0
     private var pptxZoom: Float = 1.0f
+    private var xlsxSheetCount: Int = 0
+    private var xlsxCurrentSheet: Int = 0
     private var htmlTextZoom: Int = 100
     private var htmlDarkMode: Boolean = false
 
@@ -52,8 +60,6 @@ class ViewerActivity : AppCompatActivity() {
 
         recentStore = RecentFilesStore(this)
         pdfController = PdfViewerController(this, binding.pdfImageView)
-
-        setupWebView()
         setupHudButtons()
 
         val filePath = intent?.getStringExtra(EXTRA_FILE_PATH)
@@ -67,40 +73,60 @@ class ViewerActivity : AppCompatActivity() {
             return
         }
 
-        val displayName = DocFormat.queryDisplayName(this, uri)
-        currentFormat = DocFormat.detect(this, uri, intent?.type)
-        binding.tvHudTitle.text = displayName
+        val explicitMime = intent?.type
+        binding.progressBar.visibility = View.VISIBLE
 
-        if (currentFormat == DocFormat.UNKNOWN) {
-            showError(getString(R.string.error_unsupported))
-            return
+        scope.launch {
+            val (displayName, format) = withContext(Dispatchers.IO) {
+                cleanupStaleTempPptx()
+                val name = DocFormat.queryDisplayName(this@ViewerActivity, uri)
+                val fmt = DocFormat.detect(this@ViewerActivity, uri, explicitMime)
+                if (fmt != DocFormat.UNKNOWN) {
+                    recentStore.addOrUpdate(uri.toString(), name, fmt)
+                }
+                name to fmt
+            }
+
+            currentFormat = format
+            binding.tvHudTitle.text = displayName
+
+            if (format == DocFormat.UNKNOWN) {
+                showError(getString(R.string.error_unsupported))
+                return@launch
+            }
+            loadDocument(uri, format)
         }
-
-        recentStore.addOrUpdate(uri.toString(), displayName, currentFormat)
-        loadDocument(uri, currentFormat)
     }
 
+    /**
+     * Lazily instantiates WebView ONLY for Markdown, HTML, or PPTX so PDF viewing avoids
+     * Chromium's ~60-120 MB RAM footprint and ~500 ms cold initialization cost.
+     */
     @SuppressLint("SetJavaScriptEnabled")
-    private fun setupWebView() {
-        binding.docWebView.settings.apply {
-            javaScriptEnabled = true
-            domStorageEnabled = false
-            allowFileAccess = false
-            allowContentAccess = false
-            builtInZoomControls = false
-            displayZoomControls = false
-            useWideViewPort = true
-            loadWithOverviewMode = false
-            textZoom = 100
-        }
-        binding.docWebView.setBackgroundColor(getColor(R.color.tv_bg))
-        binding.docWebView.webViewClient = object : WebViewClient() {
-            override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
-                // Keep 100% offline: block external http/https navigation
-                val scheme = request?.url?.scheme?.lowercase()
-                return scheme == "http" || scheme == "https"
+    private fun ensureWebView(): WebView {
+        webView?.let { return it }
+        val wv = WebView(this).apply {
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            isFocusable = true
+            setBackgroundColor(getColor(R.color.tv_bg))
+            settings.apply {
+                javaScriptEnabled = true
+                domStorageEnabled = false
+                allowFileAccess = false
+                allowContentAccess = false
+                builtInZoomControls = false
+                displayZoomControls = false
+                useWideViewPort = true
+                loadWithOverviewMode = false
+                textZoom = 100
             }
         }
+        binding.webViewContainer.addView(wv)
+        webView = wv
+        return wv
     }
 
     private fun setupHudButtons() {
@@ -121,13 +147,15 @@ class ViewerActivity : AppCompatActivity() {
             DocFormat.MARKDOWN -> loadMarkdown(uri)
             DocFormat.HTML -> loadHtml(uri)
             DocFormat.PPTX -> loadPptx(uri)
+            DocFormat.DOCX -> loadDocx(uri)
+            DocFormat.XLSX -> loadXlsx(uri)
             DocFormat.UNKNOWN -> showError(getString(R.string.error_unsupported))
         }
     }
 
     private fun loadPdf(uri: Uri) {
         binding.pdfImageView.visibility = View.VISIBLE
-        binding.docWebView.visibility = View.GONE
+        binding.webViewContainer.visibility = View.GONE
         binding.btnHudTheme.visibility = View.GONE
 
         scope.launch {
@@ -139,6 +167,15 @@ class ViewerActivity : AppCompatActivity() {
             }
             pdfController.renderPage(0)
             updatePageIndicator(1, pdfController.pageCount)
+            prefetchPdfNeighbor(1)
+        }
+    }
+
+    private fun prefetchPdfNeighbor(pageIndex: Int) {
+        pdfPrefetchJob?.cancel()
+        if (pageIndex !in 0 until pdfController.pageCount) return
+        pdfPrefetchJob = scope.launch(Dispatchers.IO) {
+            runCatching { pdfController.prefetchPage(pageIndex) }
         }
     }
 
@@ -150,61 +187,68 @@ class ViewerActivity : AppCompatActivity() {
         }
     }
 
+    @SuppressLint("JavascriptInterface")
     private fun loadMarkdown(uri: Uri) {
         binding.pdfImageView.visibility = View.GONE
-        binding.docWebView.visibility = View.VISIBLE
-        binding.btnHudPrev.visibility = View.GONE
-        binding.btnHudNext.visibility = View.GONE
-        binding.docWebView.settings.textZoom = 100
+        binding.webViewContainer.visibility = View.VISIBLE
+        binding.btnHudPrev.visibility = View.VISIBLE
+        binding.btnHudNext.visibility = View.VISIBLE
+        val wv = ensureWebView()
+        wv.settings.textZoom = 100
 
         scope.launch {
-            val b64 = withContext(Dispatchers.IO) {
+            val markdownText = withContext(Dispatchers.IO) {
                 runCatching {
-                    openUriStream(uri)?.use { stream ->
-                        Base64.encodeToString(stream.readBytes(), Base64.NO_WRAP)
-                    }
+                    openUriStream(uri)?.use { it.bufferedReader().readText() }
                 }.getOrNull()
             }
             binding.progressBar.visibility = View.GONE
-            if (b64 == null) {
+            if (markdownText == null) {
                 showError(getString(R.string.error_open_failed))
                 return@launch
             }
-            binding.docWebView.webViewClient = object : WebViewClient() {
+            wv.removeJavascriptInterface("MarkdownBridge")
+            wv.addJavascriptInterface(MarkdownJsBridge(markdownText), "MarkdownBridge")
+            wv.webViewClient = object : WebViewClient() {
                 override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                     val scheme = request?.url?.scheme?.lowercase()
                     return scheme == "http" || scheme == "https"
                 }
 
                 override fun onPageFinished(view: WebView?, url: String?) {
-                    binding.docWebView.evaluateJavascript("window.renderMarkdown('$b64');", null)
+                    wv.evaluateJavascript("window.initMarkdownFromBridge();", null)
                 }
             }
-            binding.docWebView.loadUrl("file:///android_asset/markdown_viewer.html")
+            wv.loadUrl("file:///android_asset/markdown_viewer.html")
         }
+    }
+
+    private class MarkdownJsBridge(private val text: String) {
+        @JavascriptInterface
+        fun getText(): String = text
     }
 
     private fun loadHtml(uri: Uri) {
         binding.pdfImageView.visibility = View.GONE
-        binding.docWebView.visibility = View.VISIBLE
+        binding.webViewContainer.visibility = View.VISIBLE
         binding.btnHudPrev.visibility = View.VISIBLE
         binding.btnHudNext.visibility = View.VISIBLE
         binding.btnHudTheme.visibility = View.VISIBLE
-        binding.docWebView.settings.domStorageEnabled = true
-        binding.docWebView.settings.loadWithOverviewMode = false
-        binding.docWebView.settings.textZoom = htmlTextZoom
+        val wv = ensureWebView()
+        wv.settings.domStorageEnabled = true
+        wv.settings.loadWithOverviewMode = false
+        wv.settings.textZoom = htmlTextZoom
         htmlDarkMode = false
 
         val localFile = if (uri.scheme == "file" && !uri.path.isNullOrBlank()) File(uri.path!!) else null
         val baseDir = localFile?.parentFile
         val baseHost = "local.tvdoc"
 
-        binding.docWebView.webViewClient = object : WebViewClient() {
+        wv.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                 val url = request?.url ?: return false
                 val scheme = url.scheme?.lowercase()
                 if (scheme == "http" || scheme == "https") {
-                    // Allow navigation only to local files served under local.tvdoc
                     return url.host != baseHost
                 }
                 return false
@@ -222,7 +266,8 @@ class ViewerActivity : AppCompatActivity() {
                         val canonicalBase = runCatching { baseDir.canonicalPath }.getOrNull()
                         val canonicalTarget = runCatching { target.canonicalPath }.getOrNull()
                         if (canonicalBase != null && canonicalTarget != null &&
-                            canonicalTarget.startsWith(canonicalBase) && target.isFile
+                            (canonicalTarget == canonicalBase || canonicalTarget.startsWith("$canonicalBase/")) &&
+                            target.isFile
                         ) {
                             val mime = guessMimeType(target.name)
                             val encoding = if (mime.startsWith("text/") || mime.contains("javascript") ||
@@ -234,7 +279,6 @@ class ViewerActivity : AppCompatActivity() {
                         }
                     }
                 }
-                // Block external network requests to keep 100% offline
                 val scheme = url.scheme?.lowercase()
                 if (scheme == "http" || scheme == "https") {
                     return WebResourceResponse("text/plain", "UTF-8", "".byteInputStream())
@@ -250,7 +294,7 @@ class ViewerActivity : AppCompatActivity() {
         if (localFile != null && localFile.isFile) {
             binding.progressBar.visibility = View.GONE
             val encodedName = Uri.encode(localFile.name)
-            binding.docWebView.loadUrl("https://$baseHost/$encodedName")
+            wv.loadUrl("https://$baseHost/$encodedName")
             return
         }
 
@@ -265,7 +309,7 @@ class ViewerActivity : AppCompatActivity() {
                 showError(getString(R.string.error_open_failed))
                 return@launch
             }
-            binding.docWebView.loadDataWithBaseURL(
+            wv.loadDataWithBaseURL(
                 "https://$baseHost/",
                 html,
                 "text/html",
@@ -298,6 +342,7 @@ class ViewerActivity : AppCompatActivity() {
     }
 
     private fun applyHtmlDarkMode(enabled: Boolean) {
+        val wv = webView ?: return
         val js = if (enabled) {
             """
             (function(){
@@ -313,14 +358,15 @@ class ViewerActivity : AppCompatActivity() {
         } else {
             "var el = document.getElementById('__tvdoc_dark_css'); if (el) el.remove();"
         }
-        binding.docWebView.evaluateJavascript(js, null)
+        wv.evaluateJavascript(js, null)
     }
 
     @SuppressLint("JavascriptInterface")
     private fun loadPptx(uri: Uri) {
         binding.pdfImageView.visibility = View.GONE
-        binding.docWebView.visibility = View.VISIBLE
-        binding.docWebView.settings.textZoom = 100
+        binding.webViewContainer.visibility = View.VISIBLE
+        val wv = ensureWebView()
+        wv.settings.textZoom = 100
 
         scope.launch {
             var parseError: String? = null
@@ -331,7 +377,6 @@ class ViewerActivity : AppCompatActivity() {
                     } else {
                         openUriStream(uri)?.use { PptxSession.openStream(it, cacheDir) }
                     }
-                    // Pre-parse ONLY Slide 1 so it renders immediately
                     if (opened != null && opened.slideCount > 0) {
                         opened.getSlideJson(0)
                     }
@@ -353,10 +398,10 @@ class ViewerActivity : AppCompatActivity() {
             pptxCurrentSlide = 0
             pptxZoom = 1.0f
 
-            binding.docWebView.removeJavascriptInterface("PptxBridge")
-            binding.docWebView.addJavascriptInterface(PptxJsBridge(session), "PptxBridge")
+            wv.removeJavascriptInterface("PptxBridge")
+            wv.addJavascriptInterface(PptxJsBridge(session), "PptxBridge")
 
-            binding.docWebView.webViewClient = object : WebViewClient() {
+            wv.webViewClient = object : WebViewClient() {
                 override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                     val scheme = request?.url?.scheme?.lowercase()
                     return scheme == "http" || scheme == "https"
@@ -399,11 +444,11 @@ class ViewerActivity : AppCompatActivity() {
                 }
 
                 override fun onPageFinished(view: WebView?, url: String?) {
-                    binding.docWebView.evaluateJavascript("window.initDeckFromBridge();", null)
+                    wv.evaluateJavascript("window.initDeckFromBridge();", null)
                     prefetchPptxNeighbor(1)
                 }
             }
-            binding.docWebView.loadUrl("https://${PptxSession.PPTX_MEDIA_HOST}/__viewer.html")
+            wv.loadUrl("https://${PptxSession.PPTX_MEDIA_HOST}/__viewer.html")
             updatePageIndicator(1, pptxSlideCount)
         }
     }
@@ -430,26 +475,190 @@ class ViewerActivity : AppCompatActivity() {
         fun getSlideJson(index: Int): String = session.getSlideJson(index)
     }
 
+    private fun loadDocx(uri: Uri) {
+        binding.pdfImageView.visibility = View.GONE
+        binding.webViewContainer.visibility = View.VISIBLE
+        binding.btnHudPrev.visibility = View.VISIBLE
+        binding.btnHudNext.visibility = View.VISIBLE
+        binding.btnHudTheme.visibility = View.VISIBLE
+        val wv = ensureWebView()
+        wv.settings.textZoom = 100
+
+        scope.launch {
+            var parseError: String? = null
+            val session = withContext(Dispatchers.IO) {
+                runCatching {
+                    if (uri.scheme == "file" && !uri.path.isNullOrBlank()) {
+                        DocxSession.openFile(File(uri.path!!))
+                    } else {
+                        openUriStream(uri)?.use { DocxSession.openStream(it, cacheDir) }
+                    }
+                }.onFailure { err ->
+                    parseError = err.message ?: err.javaClass.simpleName
+                }.getOrNull()
+            }
+            binding.progressBar.visibility = View.GONE
+            if (session == null) {
+                val detail = parseError ?: "Invalid DOCX"
+                showError("${getString(R.string.error_open_failed)}\n($detail)")
+                return@launch
+            }
+            docxSession?.close()
+            docxSession = session
+
+            wv.webViewClient = object : WebViewClient() {
+                override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                    val scheme = request?.url?.scheme?.lowercase()
+                    return scheme == "http" || scheme == "https"
+                }
+
+                override fun shouldInterceptRequest(
+                    view: WebView?,
+                    request: WebResourceRequest?
+                ): WebResourceResponse? {
+                    val url = request?.url ?: return null
+                    if (url.host == DocxSession.DOCX_HOST) {
+                        val relPath = Uri.decode(url.path ?: "").trimStart('/')
+                        if (relPath == "__doc.html") {
+                            return WebResourceResponse(
+                                "text/html",
+                                "UTF-8",
+                                ByteArrayInputStream(session.renderedHtml.toByteArray(Charsets.UTF_8))
+                            )
+                        }
+                        val media = session.readMedia(relPath)
+                        if (media != null) {
+                            return WebResourceResponse(
+                                media.first,
+                                null,
+                                ByteArrayInputStream(media.second)
+                            )
+                        }
+                        return WebResourceResponse("text/plain", "UTF-8", 404, "Not Found", emptyMap(), "".byteInputStream())
+                    }
+                    val scheme = url.scheme?.lowercase()
+                    if (scheme == "http" || scheme == "https") {
+                        return WebResourceResponse("text/plain", "UTF-8", "".byteInputStream())
+                    }
+                    return super.shouldInterceptRequest(view, request)
+                }
+            }
+            wv.loadUrl("https://${DocxSession.DOCX_HOST}/__doc.html")
+        }
+    }
+
+    @SuppressLint("JavascriptInterface")
+    private fun loadXlsx(uri: Uri) {
+        binding.pdfImageView.visibility = View.GONE
+        binding.webViewContainer.visibility = View.VISIBLE
+        binding.btnHudPrev.visibility = View.VISIBLE
+        binding.btnHudNext.visibility = View.VISIBLE
+        binding.btnHudTheme.visibility = View.VISIBLE
+        val wv = ensureWebView()
+        wv.settings.textZoom = 100
+
+        scope.launch {
+            var parseError: String? = null
+            val session = withContext(Dispatchers.IO) {
+                runCatching {
+                    val opened = if (uri.scheme == "file" && !uri.path.isNullOrBlank()) {
+                        XlsxSession.openFile(File(uri.path!!))
+                    } else {
+                        openUriStream(uri)?.use { XlsxSession.openStream(it, cacheDir) }
+                    }
+                    if (opened != null && opened.sheetCount > 0) {
+                        opened.getSheetJson(0)
+                    }
+                    opened
+                }.onFailure { err ->
+                    parseError = err.message ?: err.javaClass.simpleName
+                }.getOrNull()
+            }
+            binding.progressBar.visibility = View.GONE
+            if (session == null || session.sheetCount == 0) {
+                session?.close()
+                val detail = parseError ?: "No sheets found in XLSX"
+                showError("${getString(R.string.error_open_failed)}\n($detail)")
+                return@launch
+            }
+            xlsxSession?.close()
+            xlsxSession = session
+            xlsxSheetCount = session.sheetCount
+            xlsxCurrentSheet = 0
+
+            wv.removeJavascriptInterface("XlsxBridge")
+            wv.addJavascriptInterface(XlsxJsBridge(session), "XlsxBridge")
+            wv.webViewClient = object : WebViewClient() {
+                override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                    val scheme = request?.url?.scheme?.lowercase()
+                    return scheme == "http" || scheme == "https"
+                }
+
+                override fun onPageFinished(view: WebView?, url: String?) {
+                    wv.evaluateJavascript("window.initWorkbookFromBridge();", null)
+                    prefetchXlsxNeighbor(1)
+                }
+            }
+            wv.loadUrl("file:///android_asset/xlsx_viewer.html")
+            updateXlsxSheetIndicator()
+        }
+    }
+
+    private fun prefetchXlsxNeighbor(index: Int) {
+        val session = xlsxSession ?: return
+        if (index !in 0 until session.sheetCount) return
+        scope.launch(Dispatchers.IO) {
+            runCatching { session.getSheetJson(index) }
+        }
+    }
+
+    private fun updateXlsxSheetIndicator() {
+        val session = xlsxSession ?: return
+        val name = session.sheetNames.getOrNull(xlsxCurrentSheet) ?: "Sheet"
+        val label = "$name (${xlsxCurrentSheet + 1} / $xlsxSheetCount)"
+        binding.tvPageBadge.text = label
+        binding.tvPageBadge.visibility = View.VISIBLE
+        binding.tvHudStatus.text = label
+    }
+
+    private class XlsxJsBridge(private val session: XlsxSession) {
+        @JavascriptInterface
+        fun getSheetNamesJson(): String = session.getSheetNamesJson()
+
+        @JavascriptInterface
+        fun getSheetJson(index: Int): String = session.getSheetJson(index)
+    }
+
     private fun navigatePrevious() {
         when (currentFormat) {
             DocFormat.PDF -> {
                 if (pdfController.currentPage > 0) {
+                    val target = pdfController.currentPage - 1
                     scope.launch {
-                        pdfController.renderPage(pdfController.currentPage - 1)
+                        pdfController.renderPage(target)
                         updatePageIndicator(pdfController.currentPage + 1, pdfController.pageCount)
+                        prefetchPdfNeighbor(target - 1)
                     }
                 }
             }
             DocFormat.PPTX -> {
                 if (pptxCurrentSlide > 0) {
                     pptxCurrentSlide--
-                    binding.docWebView.evaluateJavascript("window.goToSlide($pptxCurrentSlide);", null)
+                    webView?.evaluateJavascript("window.goToSlide($pptxCurrentSlide);", null)
                     updatePageIndicator(pptxCurrentSlide + 1, pptxSlideCount)
                     prefetchPptxNeighbor(pptxCurrentSlide - 1)
                 }
             }
-            DocFormat.HTML, DocFormat.MARKDOWN -> {
-                binding.docWebView.evaluateJavascript(
+            DocFormat.XLSX -> {
+                if (xlsxCurrentSheet > 0) {
+                    xlsxCurrentSheet--
+                    webView?.evaluateJavascript("window.goToSheet($xlsxCurrentSheet);", null)
+                    updateXlsxSheetIndicator()
+                    prefetchXlsxNeighbor(xlsxCurrentSheet - 1)
+                }
+            }
+            DocFormat.HTML, DocFormat.MARKDOWN, DocFormat.DOCX -> {
+                webView?.evaluateJavascript(
                     "window.scrollBy({top: -Math.round(window.innerHeight * 0.85), behavior: 'smooth'});",
                     null
                 )
@@ -462,22 +671,32 @@ class ViewerActivity : AppCompatActivity() {
         when (currentFormat) {
             DocFormat.PDF -> {
                 if (pdfController.currentPage + 1 < pdfController.pageCount) {
+                    val target = pdfController.currentPage + 1
                     scope.launch {
-                        pdfController.renderPage(pdfController.currentPage + 1)
+                        pdfController.renderPage(target)
                         updatePageIndicator(pdfController.currentPage + 1, pdfController.pageCount)
+                        prefetchPdfNeighbor(target + 1)
                     }
                 }
             }
             DocFormat.PPTX -> {
                 if (pptxCurrentSlide + 1 < pptxSlideCount) {
                     pptxCurrentSlide++
-                    binding.docWebView.evaluateJavascript("window.goToSlide($pptxCurrentSlide);", null)
+                    webView?.evaluateJavascript("window.goToSlide($pptxCurrentSlide);", null)
                     updatePageIndicator(pptxCurrentSlide + 1, pptxSlideCount)
                     prefetchPptxNeighbor(pptxCurrentSlide + 1)
                 }
             }
-            DocFormat.HTML, DocFormat.MARKDOWN -> {
-                binding.docWebView.evaluateJavascript(
+            DocFormat.XLSX -> {
+                if (xlsxCurrentSheet + 1 < xlsxSheetCount) {
+                    xlsxCurrentSheet++
+                    webView?.evaluateJavascript("window.goToSheet($xlsxCurrentSheet);", null)
+                    updateXlsxSheetIndicator()
+                    prefetchXlsxNeighbor(xlsxCurrentSheet + 1)
+                }
+            }
+            DocFormat.HTML, DocFormat.MARKDOWN, DocFormat.DOCX -> {
+                webView?.evaluateJavascript(
                     "window.scrollBy({top: Math.round(window.innerHeight * 0.85), behavior: 'smooth'});",
                     null
                 )
@@ -491,12 +710,14 @@ class ViewerActivity : AppCompatActivity() {
             DocFormat.PDF -> pdfController.zoomIn()
             DocFormat.PPTX -> {
                 pptxZoom = (pptxZoom + 0.2f).coerceAtMost(2.5f)
-                binding.docWebView.evaluateJavascript("window.setZoom($pptxZoom);", null)
+                webView?.evaluateJavascript("window.setZoom($pptxZoom);", null)
             }
-            DocFormat.MARKDOWN -> binding.docWebView.evaluateJavascript("window.adjustFontSize(2);", null)
+            DocFormat.MARKDOWN, DocFormat.DOCX, DocFormat.XLSX -> {
+                webView?.evaluateJavascript("window.adjustFontSize(2);", null)
+            }
             DocFormat.HTML -> {
                 htmlTextZoom = (htmlTextZoom + 15).coerceAtMost(250)
-                binding.docWebView.settings.textZoom = htmlTextZoom
+                webView?.settings?.textZoom = htmlTextZoom
             }
             DocFormat.UNKNOWN -> Unit
         }
@@ -507,12 +728,14 @@ class ViewerActivity : AppCompatActivity() {
             DocFormat.PDF -> pdfController.zoomOut()
             DocFormat.PPTX -> {
                 pptxZoom = (pptxZoom - 0.2f).coerceAtLeast(0.6f)
-                binding.docWebView.evaluateJavascript("window.setZoom($pptxZoom);", null)
+                webView?.evaluateJavascript("window.setZoom($pptxZoom);", null)
             }
-            DocFormat.MARKDOWN -> binding.docWebView.evaluateJavascript("window.adjustFontSize(-2);", null)
+            DocFormat.MARKDOWN, DocFormat.DOCX, DocFormat.XLSX -> {
+                webView?.evaluateJavascript("window.adjustFontSize(-2);", null)
+            }
             DocFormat.HTML -> {
                 htmlTextZoom = (htmlTextZoom - 15).coerceAtLeast(60)
-                binding.docWebView.settings.textZoom = htmlTextZoom
+                webView?.settings?.textZoom = htmlTextZoom
             }
             DocFormat.UNKNOWN -> Unit
         }
@@ -523,12 +746,14 @@ class ViewerActivity : AppCompatActivity() {
             DocFormat.PDF -> pdfController.fitToScreen()
             DocFormat.PPTX -> {
                 pptxZoom = 1.0f
-                binding.docWebView.evaluateJavascript("window.setZoom(1.0);", null)
+                webView?.evaluateJavascript("window.setZoom(1.0);", null)
             }
-            DocFormat.MARKDOWN -> binding.docWebView.evaluateJavascript("window.resetFontSize();", null)
+            DocFormat.MARKDOWN, DocFormat.DOCX, DocFormat.XLSX -> {
+                webView?.evaluateJavascript("window.resetFontSize();", null)
+            }
             DocFormat.HTML -> {
                 htmlTextZoom = 100
-                binding.docWebView.settings.textZoom = htmlTextZoom
+                webView?.settings?.textZoom = htmlTextZoom
             }
             DocFormat.UNKNOWN -> Unit
         }
@@ -536,8 +761,8 @@ class ViewerActivity : AppCompatActivity() {
 
     private fun toggleTheme() {
         when (currentFormat) {
-            DocFormat.MARKDOWN, DocFormat.PPTX -> {
-                binding.docWebView.evaluateJavascript("window.toggleTheme();", null)
+            DocFormat.MARKDOWN, DocFormat.PPTX, DocFormat.DOCX, DocFormat.XLSX -> {
+                webView?.evaluateJavascript("window.toggleTheme();", null)
             }
             DocFormat.HTML -> {
                 htmlDarkMode = !htmlDarkMode
@@ -572,6 +797,21 @@ class ViewerActivity : AppCompatActivity() {
         binding.tvError.visibility = View.VISIBLE
     }
 
+    private fun cleanupStaleTempPptx() {
+        runCatching {
+            cacheDir.listFiles()?.forEach { file ->
+                if (file.name.startsWith("tvdoc_active_") && (
+                        file.name.endsWith(".pptx") ||
+                            file.name.endsWith(".docx") ||
+                            file.name.endsWith(".xlsx")
+                        )
+                ) {
+                    file.delete()
+                }
+            }
+        }
+    }
+
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (event.action == KeyEvent.ACTION_DOWN) {
             val hudVisible = binding.hudOverlay.visibility == View.VISIBLE
@@ -581,8 +821,8 @@ class ViewerActivity : AppCompatActivity() {
                     binding.hudOverlay.visibility = View.GONE
                     return true
                 }
-                if (currentFormat == DocFormat.HTML && binding.docWebView.canGoBack()) {
-                    binding.docWebView.goBack()
+                if (currentFormat == DocFormat.HTML && webView?.canGoBack() == true) {
+                    webView?.goBack()
                     return true
                 }
                 finish()
@@ -605,6 +845,10 @@ class ViewerActivity : AppCompatActivity() {
                     KeyEvent.KEYCODE_DPAD_RIGHT -> {
                         if (currentFormat == DocFormat.PDF && pdfController.isZoomed) {
                             pdfController.pan(-160f, 0f)
+                        } else if (currentFormat == DocFormat.XLSX) {
+                            webView?.evaluateJavascript("window.scrollHorizontalOrReturn(260);") { res ->
+                                if (res == "false") navigateNext()
+                            }
                         } else {
                             navigateNext()
                         }
@@ -613,6 +857,10 @@ class ViewerActivity : AppCompatActivity() {
                     KeyEvent.KEYCODE_DPAD_LEFT -> {
                         if (currentFormat == DocFormat.PDF && pdfController.isZoomed) {
                             pdfController.pan(160f, 0f)
+                        } else if (currentFormat == DocFormat.XLSX) {
+                            webView?.evaluateJavascript("window.scrollHorizontalOrReturn(-260);") { res ->
+                                if (res == "false") navigatePrevious()
+                            }
                         } else {
                             navigatePrevious()
                         }
@@ -621,16 +869,24 @@ class ViewerActivity : AppCompatActivity() {
                     KeyEvent.KEYCODE_DPAD_DOWN -> {
                         if (currentFormat == DocFormat.PDF && pdfController.isZoomed) {
                             pdfController.pan(0f, -160f)
-                        } else if (currentFormat == DocFormat.MARKDOWN || currentFormat == DocFormat.HTML) {
-                            binding.docWebView.evaluateJavascript("window.scrollBy({top: 280, behavior: 'smooth'});", null)
+                        } else if (currentFormat == DocFormat.MARKDOWN ||
+                            currentFormat == DocFormat.HTML ||
+                            currentFormat == DocFormat.DOCX ||
+                            currentFormat == DocFormat.XLSX
+                        ) {
+                            webView?.evaluateJavascript("window.scrollBy({top: 280, behavior: 'smooth'});", null)
                         }
                         return true
                     }
                     KeyEvent.KEYCODE_DPAD_UP -> {
                         if (currentFormat == DocFormat.PDF && pdfController.isZoomed) {
                             pdfController.pan(0f, 160f)
-                        } else if (currentFormat == DocFormat.MARKDOWN || currentFormat == DocFormat.HTML) {
-                            binding.docWebView.evaluateJavascript("window.scrollBy({top: -280, behavior: 'smooth'});", null)
+                        } else if (currentFormat == DocFormat.MARKDOWN ||
+                            currentFormat == DocFormat.HTML ||
+                            currentFormat == DocFormat.DOCX ||
+                            currentFormat == DocFormat.XLSX
+                        ) {
+                            webView?.evaluateJavascript("window.scrollBy({top: -280, behavior: 'smooth'});", null)
                         }
                         return true
                     }
@@ -646,7 +902,22 @@ class ViewerActivity : AppCompatActivity() {
         pdfController.close()
         pptxSession?.close()
         pptxSession = null
-        binding.docWebView.destroy()
+        docxSession?.close()
+        docxSession = null
+        xlsxSession?.close()
+        xlsxSession = null
+        webView?.let { wv ->
+            wv.stopLoading()
+            wv.removeJavascriptInterface("PptxBridge")
+            wv.removeJavascriptInterface("MarkdownBridge")
+            wv.removeJavascriptInterface("XlsxBridge")
+            wv.webViewClient = WebViewClient()
+            binding.webViewContainer.removeView(wv)
+            wv.clearHistory()
+            wv.loadUrl("about:blank")
+            wv.destroy()
+        }
+        webView = null
     }
 
     companion object {

@@ -8,6 +8,12 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.recyclerview.widget.LinearLayoutManager
 import com.tvdocviewer.data.StorageHelper
 import com.tvdocviewer.databinding.ActivityFileBrowserBinding
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 
 class FileBrowserActivity : AppCompatActivity() {
@@ -15,8 +21,12 @@ class FileBrowserActivity : AppCompatActivity() {
     private lateinit var binding: ActivityFileBrowserBinding
     private lateinit var adapter: FileBrowserAdapter
 
-    private lateinit var rootDir: File
-    private lateinit var currentDir: File
+    private val scope = CoroutineScope(Dispatchers.Main + Job())
+    private var navJob: Job? = null
+
+    private var rootDir: File = File("/storage/emulated/0")
+    private var rootCanonical: String = "/storage/emulated/0"
+    private var currentDir: File = rootDir
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -25,14 +35,6 @@ class FileBrowserActivity : AppCompatActivity() {
 
         val rootPath = intent.getStringExtra(EXTRA_ROOT_PATH)
         val driveLabel = intent.getStringExtra(EXTRA_DRIVE_LABEL) ?: "Files"
-
-        rootDir = if (!rootPath.isNullOrBlank()) {
-            File(rootPath)
-        } else {
-            StorageHelper.detectDrives(this).firstOrNull()?.rootDir ?: File("/storage/emulated/0")
-        }
-        currentDir = rootDir
-
         binding.tvDriveTitle.text = driveLabel
 
         adapter = FileBrowserAdapter { entry ->
@@ -43,6 +45,7 @@ class FileBrowserActivity : AppCompatActivity() {
             }
         }
 
+        binding.rvBrowserEntries.setHasFixedSize(true)
         binding.rvBrowserEntries.layoutManager = LinearLayoutManager(this)
         binding.rvBrowserEntries.adapter = adapter
 
@@ -52,28 +55,53 @@ class FileBrowserActivity : AppCompatActivity() {
             }
         }
 
-        navigateTo(currentDir)
+        scope.launch {
+            val resolvedRoot = withContext(Dispatchers.IO) {
+                val r = if (!rootPath.isNullOrBlank()) {
+                    File(rootPath)
+                } else {
+                    StorageHelper.detectDrives(this@FileBrowserActivity).firstOrNull()?.rootDir
+                        ?: File("/storage/emulated/0")
+                }
+                val canonical = runCatching { r.canonicalPath }.getOrDefault(r.absolutePath)
+                r to canonical
+            }
+            rootDir = resolvedRoot.first
+            rootCanonical = resolvedRoot.second
+            navigateTo(rootDir)
+        }
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        scope.cancel()
     }
 
     private fun navigateTo(dir: File) {
         currentDir = dir
         binding.tvCurrentPath.text = dir.absolutePath
-        val entries = StorageHelper.listDirectory(dir)
-        adapter.submitList(entries)
-        binding.tvEmptyFolder.visibility = if (entries.isEmpty()) View.VISIBLE else View.GONE
-        binding.rvBrowserEntries.visibility = if (entries.isEmpty()) View.GONE else View.VISIBLE
 
-        if (entries.isNotEmpty()) {
-            binding.rvBrowserEntries.post {
-                binding.rvBrowserEntries.getChildAt(0)?.requestFocus()
+        navJob?.cancel()
+        navJob = scope.launch {
+            val entries = withContext(Dispatchers.IO) {
+                StorageHelper.listDirectory(dir)
             }
-        } else {
-            binding.btnUpFolder.requestFocus()
+            adapter.submitList(entries) {
+                if (entries.isNotEmpty()) {
+                    binding.rvBrowserEntries.scrollToPosition(0)
+                    binding.rvBrowserEntries.post {
+                        binding.rvBrowserEntries.getChildAt(0)?.requestFocus()
+                    }
+                } else {
+                    binding.btnUpFolder.requestFocus()
+                }
+            }
+            binding.tvEmptyFolder.visibility = if (entries.isEmpty()) View.VISIBLE else View.GONE
+            binding.rvBrowserEntries.visibility = if (entries.isEmpty()) View.GONE else View.VISIBLE
         }
     }
 
     private fun goUpDirectory(): Boolean {
-        val rootCanonical = runCatching { rootDir.canonicalPath }.getOrDefault(rootDir.absolutePath)
         val currCanonical = runCatching { currentDir.canonicalPath }.getOrDefault(currentDir.absolutePath)
         if (currCanonical == rootCanonical) return false
         val parent = currentDir.parentFile ?: return false

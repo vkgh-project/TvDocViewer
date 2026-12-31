@@ -1,11 +1,15 @@
 package com.tvdocviewer.viewer
 
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.util.LruCache
 import org.json.JSONArray
 import org.json.JSONObject
 import org.w3c.dom.Document
 import org.w3c.dom.Element
 import org.w3c.dom.Node
 import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.Closeable
 import java.io.File
 import java.io.FileOutputStream
@@ -14,7 +18,9 @@ import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
+import javax.xml.parsers.DocumentBuilder
 import javax.xml.parsers.DocumentBuilderFactory
+import kotlin.math.max
 import kotlin.math.roundToInt
 
 /**
@@ -40,30 +46,42 @@ class PptxSession private constructor(
     val slideCount: Int get() = slidePaths.size
 
     private val zipLock = Any()
-    private val xmlFactory: DocumentBuilderFactory = DocumentBuilderFactory.newInstance().apply {
-        isNamespaceAware = true
+    private val cacheLock = Any()
+    private val xmlBuilderLocal = object : ThreadLocal<DocumentBuilder>() {
+        override fun initialValue(): DocumentBuilder {
+            return DocumentBuilderFactory.newInstance().apply {
+                isNamespaceAware = true
+            }.newDocumentBuilder()
+        }
     }
 
     private val masterCache = ConcurrentHashMap<String, TemplateLayer>()
     private val layoutCache = ConcurrentHashMap<String, TemplateLayer>()
     private val layoutToMaster = ConcurrentHashMap<String, String>()
-    private val slideJsonCache = ConcurrentHashMap<Int, String>()
+    private val slideJsonCache = LruCache<Int, String>(20)
 
     fun getSlideJson(index: Int): String {
         if (index < 0 || index >= slidePaths.size) return ""
-        return slideJsonCache.getOrPut(index) {
-            parseSlideAt(index)
+        synchronized(cacheLock) {
+            slideJsonCache.get(index)?.let { return it }
         }
+        val parsed = parseSlideAt(index)
+        synchronized(cacheLock) {
+            slideJsonCache.put(index, parsed)
+        }
+        return parsed
     }
 
     /**
      * Reads a media entry (e.g. `ppt/media/image1.png`) directly from the ZIP archive for
-     * WebView's shouldInterceptRequest. Returns pair of (mimeType, bytes) or null.
+     * WebView's shouldInterceptRequest. Oversized raster images (>1.8 MB) are downsampled to
+     * max 1920px so huge embedded camera photos cannot cause OOM on 1.5-2 GB RAM TVs.
      */
     fun readMedia(normalizedPath: String): Pair<String, ByteArray>? {
         val key = normalizedPath.trimStart('/').lowercase()
         val bytes = readEntryBytes(key) ?: return null
-        val mime = when (key.substringAfterLast('.', "")) {
+        val ext = key.substringAfterLast('.', "")
+        val mime = when (ext) {
             "png" -> "image/png"
             "jpg", "jpeg" -> "image/jpeg"
             "gif" -> "image/gif"
@@ -72,11 +90,45 @@ class PptxSession private constructor(
             "bmp" -> "image/bmp"
             else -> "application/octet-stream"
         }
+        if (bytes.size > LARGE_IMAGE_THRESHOLD_BYTES && (ext == "jpg" || ext == "jpeg" || ext == "png")) {
+            downsampleLargeImage(bytes, isPng = ext == "png")?.let { return it }
+        }
         return mime to bytes
     }
 
+    private fun downsampleLargeImage(rawBytes: ByteArray, isPng: Boolean): Pair<String, ByteArray>? {
+        return runCatching {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, bounds)
+            val maxSide = max(bounds.outWidth, bounds.outHeight)
+            if (maxSide <= MAX_MEDIA_DIMENSION_PX) return null
+
+            var sampleSize = 1
+            while (maxSide / (sampleSize * 2) >= MAX_MEDIA_DIMENSION_PX) {
+                sampleSize *= 2
+            }
+            val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+            val bmp = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, decodeOpts) ?: return null
+            try {
+                val out = ByteArrayOutputStream()
+                val keepPng = isPng && bmp.hasAlpha()
+                if (keepPng) {
+                    bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
+                    "image/png" to out.toByteArray()
+                } else {
+                    bmp.compress(Bitmap.CompressFormat.JPEG, 85, out)
+                    "image/jpeg" to out.toByteArray()
+                }
+            } finally {
+                bmp.recycle()
+            }
+        }.getOrNull()
+    }
+
     override fun close() {
-        slideJsonCache.clear()
+        synchronized(cacheLock) {
+            slideJsonCache.evictAll()
+        }
         masterCache.clear()
         layoutCache.clear()
         synchronized(zipLock) {
@@ -97,7 +149,8 @@ class PptxSession private constructor(
     private fun parseXml(bytes: ByteArray?): Document? {
         if (bytes == null) return null
         return runCatching {
-            val builder = synchronized(xmlFactory) { xmlFactory.newDocumentBuilder() }
+            val builder = xmlBuilderLocal.get() ?: return null
+            builder.reset()
             builder.parse(ByteArrayInputStream(bytes))
         }.getOrNull()
     }
@@ -812,6 +865,8 @@ class PptxSession private constructor(
     companion object {
         const val PPTX_MEDIA_HOST = "pptx.local"
         private const val EMU_PER_PX = 9525.0
+        private const val LARGE_IMAGE_THRESHOLD_BYTES = 1_800_000
+        private const val MAX_MEDIA_DIMENSION_PX = 1920
 
         fun openFile(file: File): PptxSession {
             return openZip(ZipFile(file), tempFile = null)

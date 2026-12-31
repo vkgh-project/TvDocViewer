@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">TV Doc Viewer</string>
-    <string name="subtitle_formats">PPTX · PDF · Markdown · HTML</string>
+    <string name="subtitle_formats">PPTX · PDF · DOCX · XLSX · Markdown · HTML</string>
     <string name="btn_open_file">Open File</string>
     <string name="btn_refresh">Refresh</string>
     <string name="btn_grant_access">Grant Storage Access</string>
@@ -11,10 +11,10 @@
     <string name="usb_files_header">USB Drive Files</string>
     <string name="recent_files_header">Recent Files</string>
     <string name="no_recent_files">No recent files yet. Connect a USB drive (SDA1/SDA2) or press Open File.</string>
-    <string name="no_usb_files">No PDF, PPTX, Markdown, or HTML files found on this drive.</string>
+    <string name="no_usb_files">No PDF, PPTX, DOCX, XLSX, Markdown, or HTML files found on this drive.</string>
     <string name="permission_warning">Storage access is required to read files from USB (SDA1/SDA2) and internal storage on Android 14.</string>
     <string name="permission_settings_unavailable">TV Settings blocked the permission screen. Grant via Settings → Apps → Special app access → All files access, or ADB.</string>
-    <string name="empty_folder">No folders or supported documents (.pdf, .pptx, .md, .html) here.</string>
+    <string name="empty_folder">No folders or supported documents (.pdf, .pptx, .docx, .xlsx, .md, .html) here.</string>
     <string name="hud_hint">D-Pad: Navigate/Scroll  ·  OK: Toggle Menu  ·  Back: Exit</string>
     <string name="hud_zoom_in">Zoom +</string>
     <string name="hud_zoom_out">Zoom -</string>

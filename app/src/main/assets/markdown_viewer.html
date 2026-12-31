@@ -102,7 +102,6 @@
     height: auto;
   }
 </style>
-<script src="mermaid.min.js"></script>
 </head>
 <body>
 <div id="content"></div>
@@ -110,6 +109,7 @@
 (function() {
   let fontSize = 15;
   let lastMarkdownText = "";
+  let mermaidLoadState = "idle"; // idle | loading | ready | failed
 
   function escapeHtml(s) {
     return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
@@ -130,7 +130,7 @@
 
   function parseMarkdown(md) {
     const lines = md.replace(/\r\n/g, "\n").split("\n");
-    let html = "";
+    const parts = [];
     let inCode = false;
     let codeLang = "";
     let codeBuf = [];
@@ -139,18 +139,18 @@
     let inTable = false;
 
     function closeLists() {
-      if (inUl) { html += "</ul>"; inUl = false; }
-      if (inOl) { html += "</ol>"; inOl = false; }
+      if (inUl) { parts.push("</ul>"); inUl = false; }
+      if (inOl) { parts.push("</ol>"); inOl = false; }
     }
     function closeTable() {
-      if (inTable) { html += "</tbody></table>"; inTable = false; }
+      if (inTable) { parts.push("</tbody></table>"); inTable = false; }
     }
     function flushCodeBlock() {
       const codeText = codeBuf.join("\n");
-      if (codeLang === "mermaid" && typeof window.mermaid !== "undefined") {
-        html += '<div class="mermaid-wrap"><div class="mermaid">' + escapeHtml(codeText) + '</div></div>';
+      if (codeLang === "mermaid") {
+        parts.push('<div class="mermaid-wrap"><div class="mermaid">' + escapeHtml(codeText) + '</div></div>');
       } else {
-        html += "<pre><code>" + escapeHtml(codeText) + "</code></pre>";
+        parts.push("<pre><code>" + escapeHtml(codeText) + "</code></pre>");
       }
     }
 
@@ -183,14 +183,14 @@
       if (line.includes("|") && i + 1 < lines.length && /^\s*\|?[\s:-]+\|[\s|:-]*$/.test(lines[i + 1])) {
         closeLists();
         const headers = line.trim().replace(/^\||\|$/g, "").split("|").map(c => c.trim());
-        html += "<table><thead><tr>" + headers.map(h => "<th>" + inlineFormat(h) + "</th>").join("") + "</tr></thead><tbody>";
+        parts.push("<table><thead><tr>" + headers.map(h => "<th>" + inlineFormat(h) + "</th>").join("") + "</tr></thead><tbody>");
         inTable = true;
         i++;
         continue;
       }
       if (inTable && line.includes("|")) {
         const cols = line.trim().replace(/^\||\|$/g, "").split("|").map(c => c.trim());
-        html += "<tr>" + cols.map(c => "<td>" + inlineFormat(c) + "</td>").join("") + "</tr>";
+        parts.push("<tr>" + cols.map(c => "<td>" + inlineFormat(c) + "</td>").join("") + "</tr>");
         continue;
       } else {
         closeTable();
@@ -200,52 +200,54 @@
       if (hMatch) {
         closeLists();
         const lvl = hMatch[1].length;
-        html += "<h" + lvl + ">" + inlineFormat(hMatch[2]) + "</h" + lvl + ">";
+        parts.push("<h" + lvl + ">" + inlineFormat(hMatch[2]) + "</h" + lvl + ">");
         continue;
       }
 
       if (/^(\*{3,}|-{3,}|_{3,})$/.test(line.trim())) {
         closeLists();
-        html += "<hr>";
+        parts.push("<hr>");
         continue;
       }
 
       if (line.trim().startsWith(">")) {
         closeLists();
-        html += "<blockquote>" + inlineFormat(line.trim().replace(/^>\s?/, "")) + "</blockquote>";
+        parts.push("<blockquote>" + inlineFormat(line.trim().replace(/^>\s?/, "")) + "</blockquote>");
         continue;
       }
 
       const ulMatch = line.match(/^\s*[-*+]\s+(.*)$/);
       if (ulMatch) {
-        if (inOl) { html += "</ol>"; inOl = false; }
-        if (!inUl) { html += "<ul>"; inUl = true; }
+        if (inOl) { parts.push("</ol>"); inOl = false; }
+        if (!inUl) { parts.push("<ul>"); inUl = true; }
         let text = ulMatch[1];
         text = text.replace(/^\[x\]\s+/i, "&#9745; ").replace(/^\[\s\]\s+/, "&#9744; ");
-        html += "<li>" + inlineFormat(text) + "</li>";
+        parts.push("<li>" + inlineFormat(text) + "</li>");
         continue;
       }
 
       const olMatch = line.match(/^\s*\d+\.\s+(.*)$/);
       if (olMatch) {
-        if (inUl) { html += "</ul>"; inUl = false; }
-        if (!inOl) { html += "<ol>"; inOl = true; }
-        html += "<li>" + inlineFormat(olMatch[1]) + "</li>";
+        if (inUl) { parts.push("</ul>"); inUl = false; }
+        if (!inOl) { parts.push("<ol>"); inOl = true; }
+        parts.push("<li>" + inlineFormat(olMatch[1]) + "</li>");
         continue;
       }
 
       closeLists();
-      html += "<p>" + inlineFormat(line) + "</p>";
+      parts.push("<p>" + inlineFormat(line) + "</p>");
     }
 
     if (inCode) flushCodeBlock();
     closeLists();
     closeTable();
-    return html;
+    return parts.join("");
   }
 
-  function renderMermaidDiagrams() {
+  function runMermaidNow() {
     if (typeof window.mermaid === "undefined") return;
+    const nodes = document.querySelectorAll(".mermaid");
+    if (nodes.length === 0) return;
     const isLight = document.body.classList.contains("light");
     try {
       window.mermaid.initialize({
@@ -253,24 +255,43 @@
         securityLevel: "strict",
         theme: isLight ? "default" : "dark"
       });
-      const nodes = document.querySelectorAll(".mermaid");
-      if (nodes.length > 0) {
-        window.mermaid.run({ nodes: nodes });
-      }
+      window.mermaid.run({ nodes: nodes });
     } catch (e) {
-      // Keep raw mermaid code visible if diagram syntax fails
+      // Keep raw mermaid text visible if syntax fails
     }
+  }
+
+  // Lazy-load 2.8 MB mermaid.min.js ONLY if the Markdown document actually contains Mermaid blocks
+  function renderMermaidIfPresent() {
+    const nodes = document.querySelectorAll(".mermaid");
+    if (nodes.length === 0) return;
+    if (mermaidLoadState === "ready") {
+      runMermaidNow();
+      return;
+    }
+    if (mermaidLoadState === "loading" || mermaidLoadState === "failed") return;
+    mermaidLoadState = "loading";
+    const s = document.createElement("script");
+    s.src = "mermaid.min.js";
+    s.onload = function() {
+      mermaidLoadState = "ready";
+      runMermaidNow();
+    };
+    s.onerror = function() {
+      mermaidLoadState = "failed";
+    };
+    document.head.appendChild(s);
   }
 
   function renderAll(scrollTop) {
     document.getElementById("content").innerHTML = parseMarkdown(lastMarkdownText);
-    renderMermaidDiagrams();
+    renderMermaidIfPresent();
     if (scrollTop) window.scrollTo(0, 0);
   }
 
-  window.renderMarkdown = function(base64Utf8) {
-    const bytes = Uint8Array.from(atob(base64Utf8), c => c.charCodeAt(0));
-    lastMarkdownText = new TextDecoder("utf-8").decode(bytes);
+  window.initMarkdownFromBridge = function() {
+    if (!window.MarkdownBridge) return;
+    lastMarkdownText = window.MarkdownBridge.getText() || "";
     renderAll(true);
   };
 

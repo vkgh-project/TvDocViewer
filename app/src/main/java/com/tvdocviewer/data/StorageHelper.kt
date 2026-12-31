@@ -12,6 +12,7 @@ import android.provider.Settings
 import androidx.core.content.ContextCompat
 import com.tvdocviewer.model.DocFormat
 import java.io.File
+import java.util.Locale
 
 data class StorageDrive(
     val label: String,
@@ -24,7 +25,8 @@ data class BrowserEntry(
     val displayName: String,
     val isDirectory: Boolean,
     val format: DocFormat,
-    val sizeBytes: Long
+    val sizeBytes: Long,
+    val formattedMeta: String = ""
 )
 
 object StorageHelper {
@@ -157,19 +159,22 @@ object StorageHelper {
                         displayName = file.name,
                         isDirectory = true,
                         format = DocFormat.UNKNOWN,
-                        sizeBytes = 0L
+                        sizeBytes = 0L,
+                        formattedMeta = "Folder"
                     )
                 )
             } else {
                 val format = detectFormatFromName(file.name)
                 if (format != DocFormat.UNKNOWN) {
+                    val size = file.length()
                     docs.add(
                         BrowserEntry(
                             file = file,
                             displayName = file.name,
                             isDirectory = false,
                             format = format,
-                            sizeBytes = file.length()
+                            sizeBytes = size,
+                            formattedMeta = "${formatFileSize(size)} · ${file.parent ?: ""}"
                         )
                     )
                 }
@@ -199,13 +204,15 @@ object StorageHelper {
                     val format = detectFormatFromName(child.name)
                     if (format != DocFormat.UNKNOWN) {
                         val relPath = child.absolutePath.removePrefix(root.absolutePath).trimStart('/')
+                        val size = child.length()
                         results.add(
                             BrowserEntry(
                                 file = child,
                                 displayName = relPath.ifEmpty { child.name },
                                 isDirectory = false,
                                 format = format,
-                                sizeBytes = child.length()
+                                sizeBytes = size,
+                                formattedMeta = "${formatFileSize(size)} · ${child.parent ?: ""}"
                             )
                         )
                     }
@@ -221,6 +228,8 @@ object StorageHelper {
         return when {
             lower.endsWith(".pdf") -> DocFormat.PDF
             lower.endsWith(".pptx") -> DocFormat.PPTX
+            lower.endsWith(".docx") -> DocFormat.DOCX
+            lower.endsWith(".xlsx") -> DocFormat.XLSX
             lower.endsWith(".md") || lower.endsWith(".markdown") -> DocFormat.MARKDOWN
             lower.endsWith(".html") || lower.endsWith(".htm") || lower.endsWith(".xhtml") -> DocFormat.HTML
             else -> DocFormat.UNKNOWN
@@ -230,8 +239,8 @@ object StorageHelper {
     fun formatFileSize(bytes: Long): String {
         if (bytes < 1024) return "$bytes B"
         val kb = bytes / 1024.0
-        if (kb < 1024) return String.format("%.1f KB", kb)
+        if (kb < 1024) return String.format(Locale.US, "%.1f KB", kb)
         val mb = kb / 1024.0
-        return String.format("%.1f MB", mb)
+        return String.format(Locale.US, "%.1f MB", mb)
     }
 }
