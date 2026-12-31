@@ -25,8 +25,10 @@ data class PptxDeck(
 /**
  * 100% offline OOXML (.pptx) parser with support for:
  * - Theme color schemes (dk1, lt1, accent1..6, tx1, bg1 + tint/shade/lumMod/alpha)
+ * - Slide Master <p:txStyles> (titleStyle, bodyStyle, otherStyle) & multi-level list styles
  * - Slide Master & Slide Layout inheritance (backgrounds, background images, static shapes/logos,
- *   and placeholder bounding boxes so text never jumps to default positions)
+ *   and placeholder bounding boxes & text styles)
+ * - Text body properties: normAutofit (fontScale, lnSpcReduction), spAutoFit, wrap, exact insets
  * - Grouped shapes (<p:grpSp>) coordinate transforms (off/ext + chOff/chExt)
  * - Decorative shapes (solidFill, gradFill, blipFill, borders, roundRect, ellipse, rotation)
  * - Formatted text runs, bullets, alignment, vertical anchoring, line breaks (<a:br/>), and tables
@@ -58,8 +60,10 @@ object PptxParser {
             rotDeg = r.rotDeg
         )
 
-        fun compose(childOffX: Double, childOffY: Double, childW: Double, childH: Double,
-                    chOffX: Double, chOffY: Double, chW: Double, chH: Double): GroupTransform {
+        fun compose(
+            childOffX: Double, childOffY: Double, childW: Double, childH: Double,
+            chOffX: Double, chOffY: Double, chW: Double, chH: Double
+        ): GroupTransform {
             val mappedOffX = offsetX + childOffX * scaleX
             val mappedOffY = offsetY + childOffY * scaleY
             val mappedW = childW * scaleX
@@ -75,11 +79,38 @@ object PptxParser {
         }
     }
 
+    private data class LevelStyle(
+        val fontPt: Double? = null,
+        val color: String? = null,
+        val align: String? = null,
+        val bold: Boolean? = null
+    ) {
+        fun mergeOver(base: LevelStyle?): LevelStyle {
+            if (base == null) return this
+            return LevelStyle(
+                fontPt = fontPt ?: base.fontPt,
+                color = color ?: base.color,
+                align = align ?: base.align,
+                bold = bold ?: base.bold
+            )
+        }
+    }
+
+    private data class MasterTextStyles(
+        val titleLevels: Map<Int, LevelStyle> = emptyMap(),
+        val bodyLevels: Map<Int, LevelStyle> = emptyMap(),
+        val otherLevels: Map<Int, LevelStyle> = emptyMap()
+    ) {
+        fun levelsForPlaceholder(phType: String): Map<Int, LevelStyle> = when (phType) {
+            "title", "ctrTitle" -> titleLevels
+            "body", "obj", "subTitle" -> bodyLevels
+            else -> otherLevels
+        }
+    }
+
     private data class PlaceholderDef(
         val rect: RectD?,
-        val defaultFontPt: Double?,
-        val defaultColor: String?,
-        val defaultAlign: String?,
+        val levelStyles: Map<Int, LevelStyle>,
         val anchor: String?
     )
 
@@ -94,7 +125,8 @@ object PptxParser {
     private data class TemplateLayer(
         val background: BackgroundSpec,
         val staticElements: List<JSONObject>,
-        val placeholders: Map<String, PlaceholderDef>
+        val placeholders: Map<String, PlaceholderDef>,
+        val txStyles: MasterTextStyles = MasterTextStyles()
     )
 
     fun parseFile(file: File): PptxDeck {
@@ -234,9 +266,10 @@ object PptxParser {
                 null to null
             }
 
-            val mergedPlaceholders = mutableMapOf<String, PlaceholderDef>()
-            masterLayer?.placeholders?.let { mergedPlaceholders.putAll(it) }
-            layoutLayer?.placeholders?.let { mergedPlaceholders.putAll(it) }
+            val mergedPlaceholders = mergePlaceholderMaps(
+                masterLayer?.placeholders.orEmpty(),
+                layoutLayer?.placeholders.orEmpty()
+            )
 
             val slideObj = parseSlide(
                 slideBytes = slideBytes,
@@ -246,7 +279,8 @@ object PptxParser {
                 themeColors = themeColors,
                 masterLayer = masterLayer,
                 layoutLayer = layoutLayer,
-                placeholders = mergedPlaceholders
+                placeholders = mergedPlaceholders,
+                masterTxStyles = masterLayer?.txStyles ?: MasterTextStyles()
             )
             slidesList.add(slideObj.toString())
         }
@@ -256,6 +290,30 @@ object PptxParser {
             heightPx = slideHeightPx,
             slidesJson = slidesList
         )
+    }
+
+    private fun mergePlaceholderMaps(
+        base: Map<String, PlaceholderDef>,
+        override: Map<String, PlaceholderDef>
+    ): Map<String, PlaceholderDef> {
+        val result = base.toMutableMap()
+        for ((k, ov) in override) {
+            val b = result[k]
+            if (b == null) {
+                result[k] = ov
+            } else {
+                val mergedLevels = b.levelStyles.toMutableMap()
+                for ((lvl, st) in ov.levelStyles) {
+                    mergedLevels[lvl] = st.mergeOver(mergedLevels[lvl])
+                }
+                result[k] = PlaceholderDef(
+                    rect = ov.rect ?: b.rect,
+                    levelStyles = mergedLevels,
+                    anchor = ov.anchor ?: b.anchor
+                )
+            }
+        }
+        return result
     }
 
     private fun parseTemplateLayer(
@@ -270,7 +328,9 @@ object PptxParser {
         val dir = parentDirOf(xmlPath)
         val rels = parseRelationships(entries[relsPathFor(xmlPath)])
 
-        val cSld = firstChild(root, "cSld") ?: return TemplateLayer(BackgroundSpec(), emptyList(), emptyMap())
+        val txStyles = parseMasterTxStyles(firstChild(root, "txStyles"), themeColors)
+        val cSld = firstChild(root, "cSld")
+            ?: return TemplateLayer(BackgroundSpec(), emptyList(), emptyMap(), txStyles)
         val bg = parseBackground(firstChild(cSld, "bg"), dir, rels, entries, themeColors)
 
         val placeholders = mutableMapOf<String, PlaceholderDef>()
@@ -286,12 +346,49 @@ object PptxParser {
                 entries = entries,
                 themeColors = themeColors,
                 placeholders = parentPlaceholders,
+                masterTxStyles = txStyles,
                 isTemplate = true,
                 outElements = staticElements,
                 outPlaceholders = placeholders
             )
         }
-        return TemplateLayer(bg, staticElements, placeholders)
+        return TemplateLayer(bg, staticElements, placeholders, txStyles)
+    }
+
+    private fun parseMasterTxStyles(txStylesEl: Element?, themeColors: Map<String, String>): MasterTextStyles {
+        if (txStylesEl == null) return MasterTextStyles()
+        return MasterTextStyles(
+            titleLevels = parseListStyleLevels(firstChild(txStylesEl, "titleStyle"), themeColors),
+            bodyLevels = parseListStyleLevels(firstChild(txStylesEl, "bodyStyle"), themeColors),
+            otherLevels = parseListStyleLevels(firstChild(txStylesEl, "otherStyle"), themeColors)
+        )
+    }
+
+    private fun parseListStyleLevels(container: Element?, themeColors: Map<String, String>): Map<Int, LevelStyle> {
+        if (container == null) return emptyMap()
+        val map = mutableMapOf<Int, LevelStyle>()
+        for (lvl in 0..8) {
+            val tag = "lvl${lvl + 1}pPr"
+            val pPr = firstChild(container, tag) ?: continue
+            val defRPr = firstChild(pPr, "defRPr")
+            val sz = defRPr?.getAttribute("sz")?.toDoubleOrNull()?.div(100.0)
+            val color = defRPr?.let { firstChild(it, "solidFill") }
+                ?.let { resolveColorFromContainer(it, themeColors) }
+            val bold = when (defRPr?.getAttribute("b")) {
+                "1" -> true
+                "0" -> false
+                else -> null
+            }
+            val align = when (pPr.getAttribute("algn")) {
+                "ctr" -> "center"
+                "r" -> "right"
+                "just" -> "justify"
+                "l" -> "left"
+                else -> null
+            }
+            map[lvl] = LevelStyle(fontPt = sz, color = color, align = align, bold = bold)
+        }
+        return map
     }
 
     private fun parseSlide(
@@ -302,7 +399,8 @@ object PptxParser {
         themeColors: Map<String, String>,
         masterLayer: TemplateLayer?,
         layoutLayer: TemplateLayer?,
-        placeholders: Map<String, PlaceholderDef>
+        placeholders: Map<String, PlaceholderDef>,
+        masterTxStyles: MasterTextStyles
     ): JSONObject {
         val doc = parseXml(slideBytes) ?: return JSONObject().put("elements", JSONArray())
         val root = doc.documentElement
@@ -333,6 +431,7 @@ object PptxParser {
                 entries = entries,
                 themeColors = themeColors,
                 placeholders = placeholders,
+                masterTxStyles = masterTxStyles,
                 isTemplate = false,
                 outElements = allElements,
                 outPlaceholders = null
@@ -358,6 +457,7 @@ object PptxParser {
         entries: Map<String, ByteArray>,
         themeColors: Map<String, String>,
         placeholders: Map<String, PlaceholderDef>,
+        masterTxStyles: MasterTextStyles,
         isTemplate: Boolean,
         outElements: MutableList<JSONObject>,
         outPlaceholders: MutableMap<String, PlaceholderDef>?
@@ -376,17 +476,11 @@ object PptxParser {
                         val txBody = firstChild(el, "txBody")
                         val bodyPr = txBody?.let { firstChild(it, "bodyPr") }
                         val anchor = bodyPr?.getAttribute("anchor")?.ifEmpty { null }
-                        val defStyle = extractDefaultTextStyle(txBody, themeColors)
-                        val def = PlaceholderDef(
-                            rect = rect,
-                            defaultFontPt = defStyle.first,
-                            defaultColor = defStyle.second,
-                            defaultAlign = defStyle.third,
-                            anchor = anchor
-                        )
+                        val levels = parseListStyleLevels(txBody?.let { firstChild(it, "lstStyle") }, themeColors)
+                        val def = PlaceholderDef(rect = rect, levelStyles = levels, anchor = anchor)
                         phKey.forEach { k -> outPlaceholders?.put(k, def) }
                     } else {
-                        parseShape(el, transform, baseDir, rels, entries, themeColors, placeholders)
+                        parseShape(el, transform, baseDir, rels, entries, themeColors, placeholders, masterTxStyles)
                             ?.let { outElements.add(it) }
                     }
                 }
@@ -427,6 +521,7 @@ object PptxParser {
                         entries = entries,
                         themeColors = themeColors,
                         placeholders = placeholders,
+                        masterTxStyles = masterTxStyles,
                         isTemplate = isTemplate,
                         outElements = outElements,
                         outPlaceholders = outPlaceholders
@@ -446,7 +541,8 @@ object PptxParser {
         rels: Map<String, String>,
         entries: Map<String, ByteArray>,
         themeColors: Map<String, String>,
-        placeholders: Map<String, PlaceholderDef>
+        placeholders: Map<String, PlaceholderDef>,
+        masterTxStyles: MasterTextStyles
     ): JSONObject? {
         val phKeys = extractPlaceholderKeys(spEl)
         val inherited = phKeys.firstNotNullOfOrNull { placeholders[it] }
@@ -457,7 +553,6 @@ object PptxParser {
         val rect = ownRect ?: inherited?.rect ?: return null
         if (rect.w <= 0.5 && rect.h <= 0.5) return null
 
-        // Shape fill, gradient, image fill, border, geometry
         var fillColor: String? = null
         var fillGradient: String? = null
         var fillImage: String? = null
@@ -483,7 +578,6 @@ object PptxParser {
             }
         }
 
-        // Check <p:style> fallback fill/font color if spPr didn't explicitly specify fill/noFill
         val styleEl = firstChild(spEl, "style")
         if (fillColor == null && fillGradient == null && fillImage == null &&
             spPr?.let { firstChild(it, "noFill") } == null && styleEl != null
@@ -497,20 +591,48 @@ object PptxParser {
         val styleFontColor = styleEl?.let { firstChild(it, "fontRef") }
             ?.let { resolveColorFromContainer(it, themeColors) }
 
-        val defaultSizePt = inherited?.defaultFontPt ?: when (phType) {
-            "title", "ctrTitle" -> 34.0
-            "subTitle" -> 22.0
-            "body", "obj" -> 18.0
-            "ftr", "dt", "sldNum" -> 12.0
-            else -> 16.0
-        }
-        val defaultTextColor = inherited?.defaultColor ?: styleFontColor
-
         val txBody = firstChild(spEl, "txBody")
         val bodyPr = txBody?.let { firstChild(it, "bodyPr") }
         val anchor = bodyPr?.getAttribute("anchor")?.ifEmpty { null } ?: inherited?.anchor
+
+        // Parse exact OOXML text insets (defaults: 91440 EMU = ~9.6px L/R, 45720 EMU = ~4.8px T/B)
+        val padL = ((bodyPr?.getAttribute("lIns")?.toDoubleOrNull() ?: 91440.0) / EMU_PER_PX).coerceIn(0.0, 48.0)
+        val padT = ((bodyPr?.getAttribute("tIns")?.toDoubleOrNull() ?: 45720.0) / EMU_PER_PX).coerceIn(0.0, 48.0)
+        val padR = ((bodyPr?.getAttribute("rIns")?.toDoubleOrNull() ?: 91440.0) / EMU_PER_PX).coerceIn(0.0, 48.0)
+        val padB = ((bodyPr?.getAttribute("bIns")?.toDoubleOrNull() ?: 45720.0) / EMU_PER_PX).coerceIn(0.0, 48.0)
+
+        // Parse PowerPoint normAutofit fontScale & lnSpcReduction, spAutoFit, and wrap="none"
+        val normAutofit = bodyPr?.let { firstChild(it, "normAutofit") }
+        val fontScale = (normAutofit?.getAttribute("fontScale")?.toDoubleOrNull()?.div(100000.0) ?: 1.0)
+            .coerceIn(0.35, 1.0)
+        val lnSpcReduction = (normAutofit?.getAttribute("lnSpcReduction")?.toDoubleOrNull()?.div(100000.0) ?: 0.0)
+            .coerceIn(0.0, 0.5)
+        val noWrap = bodyPr?.getAttribute("wrap") == "none"
+
+        // Merge level styles: Master txStyles < Layout placeholder < Shape own lstStyle
+        val masterLevels = masterTxStyles.levelsForPlaceholder(phType)
+        val layoutLevels = inherited?.levelStyles.orEmpty()
+        val shapeLevels = parseListStyleLevels(txBody?.let { firstChild(it, "lstStyle") }, themeColors)
+
+        val fallbackSizePt = when (phType) {
+            "title", "ctrTitle" -> 32.0
+            "subTitle" -> 20.0
+            "body", "obj" -> 16.0
+            "ftr", "dt", "sldNum" -> 11.0
+            else -> 14.0
+        }
+
         val paragraphs = if (txBody != null) {
-            parseTextBody(txBody, themeColors, defaultSizePt, defaultTextColor, inherited?.defaultAlign)
+            parseTextBody(
+                txBody = txBody,
+                themeColors = themeColors,
+                masterLevels = masterLevels,
+                layoutLevels = layoutLevels,
+                shapeLevels = shapeLevels,
+                fallbackSizePt = fallbackSizePt,
+                styleFontColor = styleFontColor,
+                fontScale = fontScale
+            )
         } else {
             JSONArray()
         }
@@ -534,6 +656,12 @@ object PptxParser {
                 put("borderWidth", borderWidthPx)
             }
             anchor?.let { put("anchor", it) }
+            put("padL", padL)
+            put("padT", padT)
+            put("padR", padR)
+            put("padB", padB)
+            if (lnSpcReduction > 0.0) put("lnSpcRed", lnSpcReduction)
+            if (noWrap) put("noWrap", true)
             if (paragraphs.length() > 0) put("paragraphs", paragraphs)
         }
     }
@@ -565,9 +693,12 @@ object PptxParser {
     private fun parseTextBody(
         txBody: Element,
         themeColors: Map<String, String>,
-        defaultSizePt: Double,
-        defaultColor: String?,
-        defaultAlign: String?
+        masterLevels: Map<Int, LevelStyle>,
+        layoutLevels: Map<Int, LevelStyle>,
+        shapeLevels: Map<Int, LevelStyle>,
+        fallbackSizePt: Double,
+        styleFontColor: String?,
+        fontScale: Double
     ): JSONArray {
         val paragraphs = JSONArray()
         val children = txBody.childNodes
@@ -578,22 +709,45 @@ object PptxParser {
             if (localName(pEl) != "p") continue
 
             val pPr = firstChild(pEl, "pPr")
+            val lvl = (pPr?.getAttribute("lvl")?.toIntOrNull() ?: 0).coerceIn(0, 8)
+
+            // Resolve hierarchical style for this bullet level
+            val mStyle = masterLevels[lvl] ?: masterLevels[0]
+            val lStyle = layoutLevels[lvl] ?: layoutLevels[0]
+            val sStyle = shapeLevels[lvl] ?: shapeLevels[0]
+            val merged = (sStyle ?: LevelStyle())
+                .mergeOver(lStyle)
+                .mergeOver(mStyle)
+
             val align = when (pPr?.getAttribute("algn")) {
                 "ctr" -> "center"
                 "r" -> "right"
                 "just" -> "justify"
                 "l" -> "left"
-                else -> defaultAlign
+                else -> merged.align
             }
-            val lvl = pPr?.getAttribute("lvl")?.toIntOrNull() ?: 0
             val hasBullet = pPr != null && (firstChild(pPr, "buChar") != null || firstChild(pPr, "buAutoNum") != null) &&
                 firstChild(pPr, "buNone") == null
             val bulletChar = pPr?.let { firstChild(it, "buChar") }?.getAttribute("char")?.ifEmpty { "•" } ?: "•"
 
+            val lnSpcPct = pPr?.let { firstChild(it, "lnSpc") }?.let { firstChild(it, "spcPct") }
+                ?.getAttribute("val")?.toDoubleOrNull()?.div(100000.0)
+            val spcAftPt = pPr?.let { firstChild(it, "spcAft") }?.let { firstChild(it, "spcPts") }
+                ?.getAttribute("val")?.toDoubleOrNull()?.div(100.0)
+
             val pDefRPr = pPr?.let { firstChild(it, "defRPr") }
-            val pDefSize = pDefRPr?.getAttribute("sz")?.toDoubleOrNull()?.div(100.0) ?: defaultSizePt
+            val pDefSize = pDefRPr?.getAttribute("sz")?.toDoubleOrNull()?.div(100.0)
+                ?: merged.fontPt
+                ?: (fallbackSizePt - lvl * 2.0).coerceAtLeast(10.0)
             val pDefColor = pDefRPr?.let { firstChild(it, "solidFill") }
-                ?.let { resolveColorFromContainer(it, themeColors) } ?: defaultColor
+                ?.let { resolveColorFromContainer(it, themeColors) }
+                ?: merged.color
+                ?: styleFontColor
+            val pDefBold = when (pDefRPr?.getAttribute("b")) {
+                "1" -> true
+                "0" -> false
+                else -> merged.bold ?: false
+            }
 
             val runs = JSONArray()
             val pKids = pEl.childNodes
@@ -606,9 +760,14 @@ object PptxParser {
                         val text = firstChild(kel, "t")?.textContent.orEmpty()
                         if (text.isNotEmpty()) {
                             val rPr = firstChild(kel, "rPr")
-                            val bold = rPr?.getAttribute("b") == "1"
+                            val bold = when (rPr?.getAttribute("b")) {
+                                "1" -> true
+                                "0" -> false
+                                else -> pDefBold
+                            }
                             val italic = rPr?.getAttribute("i") == "1"
-                            val sizePt = rPr?.getAttribute("sz")?.toDoubleOrNull()?.div(100.0) ?: pDefSize
+                            val rawSizePt = rPr?.getAttribute("sz")?.toDoubleOrNull()?.div(100.0) ?: pDefSize
+                            val finalSizePt = (rawSizePt * fontScale).coerceAtLeast(6.0)
                             val color = rPr?.let { firstChild(it, "solidFill") }
                                 ?.let { resolveColorFromContainer(it, themeColors) } ?: pDefColor
                             runs.put(
@@ -616,7 +775,7 @@ object PptxParser {
                                     put("text", text)
                                     if (bold) put("bold", true)
                                     if (italic) put("italic", true)
-                                    put("sizePt", sizePt)
+                                    put("sizePt", finalSizePt)
                                     if (color != null) put("color", color)
                                 }
                             )
@@ -638,6 +797,8 @@ object PptxParser {
                             put("bulletChar", bulletChar)
                         }
                         if (lvl > 0) put("lvl", lvl)
+                        if (lnSpcPct != null) put("lnSpc", lnSpcPct)
+                        if (spcAftPt != null) put("spcAft", spcAftPt)
                     }
                 )
             }
@@ -705,6 +866,7 @@ object PptxParser {
             put("x", rect.x)
             put("y", rect.y)
             put("w", rect.w)
+            put("h", rect.h)
             put("rows", rows)
         }
     }
@@ -786,7 +948,6 @@ object PptxParser {
                 }
             }
         }
-        // Standard OOXML aliases
         map["tx1"] = map["dk1"] ?: "#000000"
         map["bg1"] = map["lt1"] ?: "#FFFFFF"
         map["tx2"] = map["dk2"] ?: "#1F2937"
@@ -893,26 +1054,6 @@ object PptxParser {
 
     private fun extractPlaceholderType(el: Element): String {
         return firstDescendant(el, "ph")?.getAttribute("type").orEmpty()
-    }
-
-    private fun extractDefaultTextStyle(
-        txBody: Element?,
-        themeColors: Map<String, String>
-    ): Triple<Double?, String?, String?> {
-        if (txBody == null) return Triple(null, null, null)
-        val lstStyle = firstChild(txBody, "lstStyle")
-        val lvl1pPr = lstStyle?.let { firstChild(it, "lvl1pPr") }
-        val defRPr = lvl1pPr?.let { firstChild(it, "defRPr") }
-        val sz = defRPr?.getAttribute("sz")?.toDoubleOrNull()?.div(100.0)
-        val color = defRPr?.let { firstChild(it, "solidFill") }?.let { resolveColorFromContainer(it, themeColors) }
-        val align = when (lvl1pPr?.getAttribute("algn")) {
-            "ctr" -> "center"
-            "r" -> "right"
-            "just" -> "justify"
-            "l" -> "left"
-            else -> null
-        }
-        return Triple(sz, color, align)
     }
 
     private data class RelItem(val id: String, val type: String, val target: String)

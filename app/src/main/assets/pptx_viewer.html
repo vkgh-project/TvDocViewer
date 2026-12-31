@@ -42,14 +42,14 @@
     display: flex;
     flex-direction: column;
     justify-content: flex-start;
-    padding: 4px 8px;
     overflow: hidden;
     word-wrap: break-word;
-    line-height: 1.2;
+    overflow-wrap: break-word;
+    line-height: 1.16;
   }
   .el-shape.anchor-ctr { justify-content: center; }
   .el-shape.anchor-b { justify-content: flex-end; }
-  .el-shape p { margin-bottom: 0.22em; }
+  .el-shape p { margin-bottom: 0.18em; }
   .el-shape p:last-child { margin-bottom: 0; }
   .el-img {
     position: absolute;
@@ -58,11 +58,13 @@
   .el-table {
     position: absolute;
     border-collapse: collapse;
-    font-size: 14px;
+    font-size: 13px;
+    table-layout: fixed;
+    word-wrap: break-word;
   }
   .el-table td {
     border: 1px solid #94a3b8;
-    padding: 5px 8px;
+    padding: 4px 6px;
     vertical-align: top;
   }
 </style>
@@ -87,9 +89,50 @@
     stage.style.transform = "scale(" + (baseScale * zoomFactor) + ")";
   }
 
+  /**
+   * Shrinks font sizes inside a text shape proportionally if Android's font metrics cause
+   * the rendered text to overflow the shape's bounding box (scrollHeight > clientHeight or
+   * scrollWidth > clientWidth). Prevents text clipping and overlapping across shapes.
+   */
+  function autoFitShape(div, noWrap) {
+    const spans = div.querySelectorAll("span[data-base-px]");
+    if (spans.length === 0) return;
+
+    function overflows() {
+      const vOver = div.clientHeight > 4 && div.scrollHeight > div.clientHeight + 2;
+      const hOver = div.clientWidth > 4 && div.scrollWidth > div.clientWidth + 2;
+      return noWrap ? (vOver || hOver) : (vOver || hOver);
+    }
+
+    if (!overflows()) return;
+
+    let factor = 0.96;
+    while (factor >= 0.42 && overflows()) {
+      for (let i = 0; i < spans.length; i++) {
+        const basePx = parseFloat(spans[i].getAttribute("data-base-px"));
+        spans[i].style.fontSize = Math.max(7, basePx * factor) + "px";
+      }
+      if (factor < 0.8) {
+        div.style.lineHeight = "1.08";
+      }
+      factor -= 0.04;
+    }
+  }
+
+  function autoFitTable(tbl, maxH) {
+    if (!maxH || maxH <= 10) return;
+    let size = 13;
+    while (size >= 7 && tbl.scrollHeight > maxH + 4) {
+      size -= 1;
+      tbl.style.fontSize = size + "px";
+    }
+  }
+
   function renderSlideObject(slide) {
     const stage = document.getElementById("stage");
     stage.innerHTML = "";
+    stage.style.width = deckWidth + "px";
+    stage.style.height = deckHeight + "px";
     stage.style.background = slide.bgGradient || slide.bg || "#ffffff";
 
     if (slide.bgImage) {
@@ -119,6 +162,19 @@
         div.style.top = el.y + "px";
         div.style.width = el.w + "px";
         div.style.height = el.h + "px";
+
+        const pT = el.padT !== undefined ? el.padT : 4;
+        const pR = el.padR !== undefined ? el.padR : 8;
+        const pB = el.padB !== undefined ? el.padB : 4;
+        const pL = el.padL !== undefined ? el.padL : 8;
+        div.style.padding = pT + "px " + pR + "px " + pB + "px " + pL + "px";
+
+        if (el.lnSpcRed) {
+          div.style.lineHeight = Math.max(1.0, 1.18 - el.lnSpcRed).toFixed(2);
+        }
+        if (el.noWrap) {
+          div.style.whiteSpace = "nowrap";
+        }
         if (el.rot) div.style.transform = "rotate(" + el.rot + "deg)";
         if (el.grad) {
           div.style.background = el.grad;
@@ -139,14 +195,20 @@
           div.style.borderRadius = Math.min(el.w, el.h) * 0.14 + "px";
         }
 
-        if (el.paragraphs && el.paragraphs.length > 0) {
+        const hasParagraphs = el.paragraphs && el.paragraphs.length > 0;
+        if (hasParagraphs) {
           el.paragraphs.forEach(p => {
             const pEl = document.createElement("p");
             if (p.align) pEl.style.textAlign = p.align;
-            if (p.lvl) pEl.style.paddingLeft = (p.lvl * 18) + "px";
+            if (p.lvl) pEl.style.paddingLeft = (p.lvl * 16) + "px";
+            if (p.lnSpc) pEl.style.lineHeight = Math.max(1.0, Math.min(1.6, p.lnSpc)).toFixed(2);
+            if (p.spcAft) pEl.style.marginBottom = Math.min(16, p.spcAft * 0.8) + "px";
             if (p.bullet) {
+              const firstRunSize = (p.runs && p.runs[0] && p.runs[0].sizePt) ? p.runs[0].sizePt * 1.24 : 18;
               const b = document.createElement("span");
               b.textContent = (p.bulletChar || "•") + " ";
+              b.setAttribute("data-base-px", firstRunSize.toFixed(2));
+              b.style.fontSize = firstRunSize + "px";
               pEl.appendChild(b);
             }
             (p.runs || []).forEach(r => {
@@ -158,14 +220,21 @@
               span.textContent = r.text || "";
               if (r.bold) span.style.fontWeight = "700";
               if (r.italic) span.style.fontStyle = "italic";
-              if (r.sizePt) span.style.fontSize = (r.sizePt * 1.33) + "px";
+              // Slight 0.93 calibration (1.24 vs 1.333) compensates for Roboto being wider than Calibri/Arial
+              const px = (r.sizePt || 14) * 1.24;
+              span.setAttribute("data-base-px", px.toFixed(2));
+              span.style.fontSize = px + "px";
               if (r.color) span.style.color = r.color;
               pEl.appendChild(span);
             });
             div.appendChild(pEl);
           });
         }
+
         stage.appendChild(div);
+        if (hasParagraphs) {
+          autoFitShape(div, !!el.noWrap);
+        }
       } else if (el.type === "table" && el.rows) {
         const tbl = document.createElement("table");
         tbl.className = "el-table";
@@ -187,6 +256,7 @@
           tbl.appendChild(tr);
         });
         stage.appendChild(tbl);
+        autoFitTable(tbl, el.h);
       }
     });
 
